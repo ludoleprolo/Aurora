@@ -1471,6 +1471,18 @@ impl Library {
                 games: favs,
             });
         }
+        if group_by == themes::LibraryGrouping::None {
+            let rest: Vec<&Entry> = items.iter().filter(|e| !self.favorites.contains(&e.app_id)).collect();
+            if !rest.is_empty() {
+                groups.push(SidebarGroup {
+                    key: "sys:all".into(),
+                    label: rest_label.to_string(),
+                    collection: None,
+                    games: rest,
+                });
+            }
+            return groups;
+        }
         if group_by == themes::LibraryGrouping::LastPlayed {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
             let year = ui::calendar_date(now).0;
@@ -5606,6 +5618,14 @@ mod themed_library_tests {
         let fallback = lib.sidebar_groups_with_history(&items, None, themes::LibraryGrouping::Installed, "Not installed", false);
         let fallback_labels: Vec<&str> = fallback.iter().map(|g| g.label.as_str()).collect();
         assert_eq!(fallback_labels, vec!["Favorites", "Not installed"]);
+
+        // LibraryGrouping::None merges all non-favorite games into a single flat group.
+        let flat = lib.sidebar_groups_with_history(&items, None, themes::LibraryGrouping::None, "All games", true);
+        let flat_summary: Vec<(&str, Vec<AppId>)> = flat.iter().map(|g| (g.label.as_str(), g.games.iter().map(|e| e.app_id).collect())).collect();
+        assert_eq!(flat_summary, vec![
+            ("Favorites", vec![10]),
+            ("All games", vec![20, 30, 40]),
+        ]);
     }
 
     #[test]
