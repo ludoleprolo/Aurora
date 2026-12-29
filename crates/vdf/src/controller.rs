@@ -279,7 +279,9 @@ impl LayoutDocument {
         for (id, raw) in preset.and_then(|p| p.obj("group_source_bindings")).into_iter().flat_map(Obj::iter) {
             let mut words = raw.as_str().unwrap_or_default().split_whitespace();
             let Some(source) = words.next() else { continue };
-            if words.next() != Some("active") || words.next() == Some("modeshift") {
+            if !words.next().is_some_and(|status| status.eq_ignore_ascii_case("active"))
+                || words.next().is_some_and(|kind| kind.eq_ignore_ascii_case("modeshift"))
+            {
                 continue;
             }
             let Some(group) = groups.get(id) else { continue };

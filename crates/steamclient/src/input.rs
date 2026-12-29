@@ -126,9 +126,12 @@ pub(crate) fn activators<T>(input: &vdf::Obj, select: impl Fn(Output) -> Option<
         };
         let ms = |key| act.obj("settings")?.u64(key).map(Duration::from_millis);
         let delay_start = match kind {
-            ActivatorKind::LongPress => ms("long_press_time").or_else(|| ms("delay_start")),
-            _ => ms("delay_start"),
-        }.unwrap_or_default();
+            // Default to a 320 ms hold only when neither threshold is specified.
+            ActivatorKind::LongPress => ms("long_press_time")
+                .or_else(|| ms("delay_start"))
+                .unwrap_or(Duration::from_millis(320)),
+            _ => ms("delay_start").unwrap_or_default(),
+        };
         result.push(ActivatorBinding { kind, delay_start, delay_end: ms("delay_end").unwrap_or_default(), actions });
     }
     result
@@ -173,7 +176,10 @@ impl PressState {
                 || self.previous.is_none_or(|t| t < edge || t.duration_since(edge) < start))
         };
         let active = match binding.kind {
-            ActivatorKind::StartPress => self.pressed.is_some_and(pulse),
+            ActivatorKind::StartPress => self.pressed.is_some_and(|press| {
+                pulse(press) && (self.down()
+                    || self.released.is_some_and(|release| release.duration_since(press) >= start))
+            }),
             ActivatorKind::Release => self.released.is_some_and(pulse),
             ActivatorKind::FullPress | ActivatorKind::LongPress => self.pressed.is_some_and(|press| {
                 if self.down() {
@@ -269,7 +275,9 @@ impl Bindings {
                                 .filter_map(|(gid, v)| {
                                     let mut w = v.as_str()?.split_whitespace();
                                     let source = w.next()?.to_string();
-                                    (w.next() == Some("active") && w.next() != Some("modeshift")).then(|| (source, gid.to_string()))
+                                    (w.next()?.eq_ignore_ascii_case("active")
+                                        && !w.next().is_some_and(|kind| kind.eq_ignore_ascii_case("modeshift")))
+                                        .then(|| (source, gid.to_string()))
                                 })
                                 .collect()
                         })
@@ -1116,6 +1124,45 @@ mod tests {
             "15" "dpad active" "16" "dpad inactive" "17" "dpad active modeshift"
         } }
     }"#;
+
+    #[test]
+    fn mixed_case_active_and_modeshift_select_only_the_base_group() {
+        let config = DPAD.replace("dpad active", "dpad Active").replace("modeshift", "ModeShift");
+        let bindings = Bindings::parse(&config).unwrap();
+        assert_eq!(bindings.presets["Default"], [("dpad".to_string(), "15".to_string())]);
+        assert_eq!(LayoutDocument::parse(&config).unwrap().legacy_map(),
+                   LayoutDocument::parse(DPAD).unwrap().legacy_map());
+    }
+
+    #[test]
+    fn delayed_start_press_cancels_short_taps() {
+        let binding = ActivatorBinding {
+            kind: ActivatorKind::StartPress,
+            delay_start: Duration::from_millis(40),
+            delay_end: Duration::ZERO,
+            actions: vec![A],
+        };
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let down = PressState::default().update(true, start);
+        let tap = down.update(false, at(39));
+        assert!(tap.active(&binding).is_empty());
+        assert!(tap.update(false, at(40)).active(&binding).is_empty());
+        assert_eq!(down.update(true, at(40)).active(&binding), &[A]);
+        assert_eq!(down.update(false, at(41)).active(&binding), &[A]);
+    }
+
+    #[test]
+    fn long_press_without_settings_requires_320_ms() {
+        let doc = vdf::parse(r#""activators" {
+            "Long_Press" { "bindings" { "binding" "game_action Set hold" } }
+        }"#).unwrap();
+        let bindings = activators(&doc, Some);
+        let start = Instant::now();
+        let down = PressState::default().update(true, start);
+        assert!(down.update(true, start + Duration::from_millis(319)).active(&bindings[0]).is_empty());
+        assert_eq!(down.update(true, start + Duration::from_millis(320)).active(&bindings[0]).len(), 1);
+    }
 
     #[test]
     fn issue_247_dpad_taps_and_holds() {

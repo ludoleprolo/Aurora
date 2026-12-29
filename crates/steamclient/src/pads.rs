@@ -688,13 +688,23 @@ pub(crate) fn synthetic_pad() -> Option<Sample> {
     })
 }
 
-fn translated(i: usize, sample: Sample, family: u8) -> Pad {
+fn reset_timed_inputs(slot: usize) {
+    let mut state = LEGACY.lock().unwrap_or_else(|e| e.into_inner());
+    for input in &mut state.timed {
+        input.slots[slot] = PressState::default();
+    }
+}
+
+fn translated(i: usize, sample: Sample, family: u8, neutral: bool) -> Pad {
+    if neutral {
+        return sample.pad;
+    }
     if !steam_input_enabled() || !pads_shm::family_allowed(family_mask(), family) {
         return sample.pad;
     }
     let mut state = LEGACY.lock().unwrap_or_else(|e| e.into_inner());
     let Some(previous) = state.packets.get(i).copied() else { return sample.pad };
-    if state.map.0.is_empty() && previous.is_none() {
+    if state.map.0.is_empty() && state.timed.is_empty() && previous.is_none() {
         return sample.pad;
     }
     let mut mapped = state.remap(i, sample, Instant::now());
@@ -745,6 +755,10 @@ fn apply_neutral_and_packet(slot: usize, p: &mut Pad, neutral: bool) {
     if slot < 4 {
         let prev = LAST_NEUTRAL[slot].swap(neutral, Ordering::AcqRel);
         if prev != neutral {
+            if neutral {
+                // Forget held buttons so closing the overlay cannot trigger Release.
+                reset_timed_inputs(slot);
+            }
             PACKET_BUMP[slot].fetch_add(1, Ordering::Relaxed);
             KEYSTROKES.lock().unwrap_or_else(|e| e.into_inner()).clear_all();
         }
@@ -767,11 +781,13 @@ fn serve_get_state(i: u32, out: *mut Pad, ex: bool, real_fn: Option<GetState>, b
     if r == ERROR_SUCCESS {
         if !out.is_null() {
             let raw = unsafe { out.read_unaligned() };
-            let mut p = translated(i as usize, Sample { pad: raw, ..Default::default() }, pads_shm::SLOT_FAMILY_XBOX);
+            let neutral = crate::overlay::is_open();
+            let sample = Sample { pad: raw, ..Default::default() };
+            let mut p = translated(i as usize, sample, pads_shm::SLOT_FAMILY_XBOX, neutral);
             if !ex {
                 p.buttons &= !GUIDE;
             }
-            apply_neutral_and_packet(i as usize, &mut p, crate::overlay::is_open());
+            apply_neutral_and_packet(i as usize, &mut p, neutral);
             unsafe { out.write_unaligned(p) };
         }
         return ERROR_SUCCESS;
@@ -789,21 +805,18 @@ fn serve_get_state(i: u32, out: *mut Pad, ex: bool, real_fn: Option<GetState>, b
                 paddles: st.paddles,
                 gyro: motion(i as usize).map(|(_, gyro)| gyro).unwrap_or_default(),
             };
-            let mut p = translated(i as usize, sample, st.family);
+            let neutral = !XINPUT_ENABLED.load(Ordering::Acquire) || crate::overlay::is_open();
+            let mut p = translated(i as usize, sample, st.family, neutral);
             if !ex {
                 p.buttons &= !GUIDE;
             }
-            let neutral = !XINPUT_ENABLED.load(Ordering::Acquire) || crate::overlay::is_open();
             apply_neutral_and_packet(i as usize, &mut p, neutral);
             unsafe { out.write_unaligned(p) };
             ERROR_SUCCESS
         }
         None => {
             // A new controller in this slot must not inherit a held button.
-            let mut state = LEGACY.lock().unwrap_or_else(|e| e.into_inner());
-            for input in &mut state.timed {
-                input.slots[i as usize] = PressState::default();
-            }
+            reset_timed_inputs(i as usize);
             r
         }
     }
