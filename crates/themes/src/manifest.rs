@@ -464,10 +464,22 @@ pub struct ThemeOption {
 
 impl ThemeOption {
     pub fn is_native_accent(&self) -> bool {
-        self.kind == OptionKind::Select && self.choices.iter().any(|choice| {
-            choice.overrides.as_ref().and_then(|bundle| bundle.native)
-                .is_some_and(|native| native.accent.is_some())
-        })
+        self.kind == OptionKind::Select
+            && !self.choices.is_empty()
+            && self.choices.iter().all(|choice| {
+                matches!(
+                    &choice.overrides,
+                    Some(OverrideBundle {
+                        native: Some(NativeThemeOverrides {
+                            accent: Some(_),
+                            color_scheme: None,
+                        }),
+                        theme: None,
+                        background: None,
+                        layout_file: None,
+                    })
+                )
+            })
     }
 
     pub fn apply(

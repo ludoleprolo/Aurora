@@ -639,6 +639,25 @@ mod tests {
     }
 
     #[test]
+    fn only_pure_accent_choices_allow_custom_colors() {
+        let mut manifest = crate::ThemeManifest::parse(include_str!(
+            "../../../docs/examples/adwaita/theme.toml"
+        ))
+        .unwrap();
+        let option = manifest.options.get_mut("accent").unwrap();
+        assert!(option.is_native_accent());
+
+        let bundle = option.choices[0].overrides.as_mut().unwrap();
+        bundle.native.as_mut().unwrap().color_scheme = Some(NativeColorScheme::Dark);
+        assert!(!option.is_native_accent());
+
+        let bundle = option.choices[0].overrides.as_mut().unwrap();
+        bundle.native.as_mut().unwrap().color_scheme = None;
+        bundle.layout_file = Some("alternate.toml".into());
+        assert!(!option.is_native_accent());
+    }
+
+    #[test]
     fn adwaita_hex_option_chooses_contrasting_foreground() {
         let manifest = crate::ThemeManifest::parse(include_str!(
             "../../../docs/examples/adwaita/theme.toml"
@@ -676,8 +695,12 @@ mod tests {
                 assert_ne!(text.r(), text.b());
                 let fg = ui::theme::relative_luminance(text);
                 let fill = ui::theme::relative_luminance(theme.accent);
-                assert!(if dark { fg > fill } else { fg < fill });
                 let bg = ui::theme::relative_luminance(theme.bg);
+                if (fill.max(bg) + 0.05) / (fill.min(bg) + 0.05) >= 4.5 {
+                    assert_eq!(text, theme.accent);
+                } else {
+                    assert!(if dark { fg > fill } else { fg < fill });
+                }
                 assert!((fg.max(bg) + 0.05) / (fg.min(bg) + 0.05) >= 4.5);
             }
         }

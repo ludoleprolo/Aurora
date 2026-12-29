@@ -349,10 +349,10 @@ impl Theme {
     pub fn custom_accent_text(&self) -> Color32 {
         let target = if self.dark { Color32::WHITE } else { Color32::BLACK };
         let bg = relative_luminance(self.bg) + 0.05;
-        for step in 1..10 {
+        for step in 0..10 {
             let color = crate::widgets::mix(self.accent, target, step as f32 / 10.0);
             let fg = relative_luminance(color) + 0.05;
-            let contrast = if self.dark { fg / bg } else { bg / fg };
+            let contrast = fg.max(bg) / fg.min(bg);
             if contrast >= 4.5 {
                 return color;
             }
@@ -1037,6 +1037,16 @@ pub fn install_fonts_for_theme(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_accent_text_preserves_readable_colors_even_on_inverted_backgrounds() {
+        for dark in [false, true] {
+            for (bg, accent) in [(Color32::WHITE, hex(0x204060)), (Color32::BLACK, hex(0xffcc66))] {
+                let theme = Theme { dark, bg, accent, ..Theme::default() };
+                assert_eq!(theme.custom_accent_text(), accent);
+            }
+        }
+    }
 
     #[test]
     fn only_dark_metro_uses_white_links() {
