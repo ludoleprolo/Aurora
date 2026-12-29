@@ -279,7 +279,7 @@ fn scan_markers(dir: &Path, depth: u32) -> Option<&'static str> {
 // ---------------------------------------------------------- spawning
 
 fn safe_install_rel(install_dir: &Path, rel: &str) -> Option<PathBuf> {
-    if rel.is_empty() || rel.contains('\0') || rel.contains(':') || rel.starts_with('/') || rel.starts_with('\\') {
+    if rel.is_empty() || rel.contains('\0') || (cfg!(windows) && rel.contains(':')) || rel.starts_with('/') || rel.starts_with('\\') {
         return None;
     }
     let mut out = install_dir.to_path_buf();
@@ -2753,15 +2753,18 @@ mod linux {
     }
 
     // Only walk components already validated by safe_install_rel.
-    fn actual_case(install_dir: &Path, path: &Path) -> Option<PathBuf> {
+    fn actual_case(install_dir: &Path, path: &Path, leaf_is_dir: bool) -> Option<PathBuf> {
         let mut dir = install_dir.to_path_buf();
-        for part in path.strip_prefix(install_dir).ok()? {
+        let mut parts = path.strip_prefix(install_dir).ok()?.iter().peekable();
+        while let Some(part) = parts.next() {
+            let want_dir = leaf_is_dir || parts.peek().is_some();
+            let matches_type = |p: &Path| if want_dir { p.is_dir() } else { p.is_file() };
             let exact = dir.join(part);
-            dir = if exact.exists() {
+            dir = if matches_type(&exact) {
                 exact
             } else {
                 std::fs::read_dir(&dir).ok()?.flatten()
-                    .find(|entry| entry.file_name().eq_ignore_ascii_case(part))?.path()
+                    .find(|entry| entry.file_name().eq_ignore_ascii_case(part) && matches_type(&entry.path()))?.path()
             };
         }
         Some(dir)
@@ -2771,18 +2774,18 @@ mod linux {
         let exe = safe_install_rel(install_dir, &o.executable).ok_or("unsafe launch executable path")?;
         let cwd = match o.working_dir.as_str() {
             "" => None,
-            "." | "./" | ".\\" => Some(install_dir.to_path_buf()),
+            rel if rel.starts_with('.') && rel.split(['/', '\\']).all(|part| matches!(part, "" | ".")) => Some(install_dir.to_path_buf()),
             rel => {
                 let dir = safe_install_rel(install_dir, rel).ok_or("unsafe working directory path")?;
-                Some(if dir.is_dir() { dir } else { actual_case(install_dir, &dir).unwrap_or(dir) })
+                Some(if dir.is_dir() { dir } else { actual_case(install_dir, &dir, true).unwrap_or(dir) })
             }
         };
         // Steam usually names the executable relative to the install root,
         // but some launch options name it relative to workingdir.
         let alternate = cwd.as_deref().filter(|dir| *dir != install_dir).and_then(|dir| safe_install_rel(dir, &o.executable));
-        let paths = std::iter::once(&exe).chain(&alternate);
+        let mut paths = std::iter::once(&exe).chain(&alternate);
         let found = paths.clone().find(|p| p.is_file()).cloned()
-            .or_else(|| paths.filter_map(|p| actual_case(install_dir, p)).find(|p| p.is_file()))
+            .or_else(|| paths.find_map(|p| actual_case(install_dir, p, false)))
             .ok_or_else(|| {
                 let other = alternate.map(|p| format!(" or {}", p.display())).unwrap_or_default();
                 format!("executable not found at {}{other}", exe.display())
@@ -2853,7 +2856,7 @@ mod linux {
                 Ok((exe, cwd)) if run_native => {
                     return Ok(Plan { exe, cwd, arguments: o.arguments.clone(), tool: None, steam_root: root });
                 }
-                Err(e) if !has_windows => return Err(format!("{}: {e}", app.name)),
+                Err(e) if !forced && !has_windows => return Err(format!("{}: {e}", app.name)),
                 _ => {}
             }
         }
@@ -3479,6 +3482,63 @@ mod tests {
         app.launch.push(model::LaunchOption { executable: "Godot".into(), os_list: "linux".into(), ..Default::default() });
         let error = linux::plan(&app, dir.path()).err().expect("no installed build");
         assert!(error.contains(&dir.path().join("Godot").display().to_string()), "{error}");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn forced_proton_reports_missing_windows_executable_when_both_builds_are_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(vec![], "Windows.exe");
+        app.app_id = 4_000_000_200;
+        app.launch.push(model::LaunchOption { executable: "Godot".into(), os_list: "linux".into(), ..Default::default() });
+        set_app_proton(app.app_id, Some(DEFAULT_PROTON.into()));
+        let result = linux::plan(&app, dir.path());
+        set_app_proton(app.app_id, None);
+        let error = result.err().expect("no installed build");
+        assert!(error.contains(&dir.path().join("Windows.exe").display().to_string()), "{error}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_launch_paths_allow_colons() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin:linux");
+        std::fs::create_dir(&bin).unwrap();
+        let exe = bin.join("game:64");
+        std::fs::write(&exe, b"").unwrap();
+        let opt = model::LaunchOption { executable: "game:64".into(), working_dir: "bin:linux".into(), ..Default::default() };
+        assert_eq!(linux::resolve(dir.path(), &opt).unwrap(), (exe, bin));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn case_lookup_skips_exact_names_of_the_wrong_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("Bin");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::write(dir.path().join("bin"), b"").unwrap();
+        std::fs::create_dir(bin.join("game")).unwrap();
+        let exe = bin.join("Game");
+        std::fs::write(&exe, b"").unwrap();
+        let opt = model::LaunchOption { executable: "bin/game".into(), working_dir: "bin".into(), ..Default::default() };
+        assert_eq!(linux::resolve(dir.path(), &opt).unwrap(), (exe, bin));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn dot_only_working_directories_resolve_to_install_root() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("bin")).unwrap();
+        std::fs::write(dir.path().join("bin/game"), b"").unwrap();
+        let mut opt = model::LaunchOption { executable: "bin/game".into(), ..Default::default() };
+        for rel in ["./.", r".\.", r".//.\./"] {
+            opt.working_dir = rel.into();
+            assert_eq!(linux::resolve(dir.path(), &opt).unwrap().1, dir.path());
+        }
+        for rel in ["/.", r"\.", "./..", "./\0"] {
+            opt.working_dir = rel.into();
+            assert_eq!(linux::resolve(dir.path(), &opt).unwrap_err(), "unsafe working directory path");
+        }
     }
 
     #[cfg(not(windows))]
