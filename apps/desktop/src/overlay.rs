@@ -1708,10 +1708,13 @@ fn resizing_window(ctx: &egui::Context, layer: egui::LayerId) -> bool {
 
 fn position_window<'a>(ctx: &egui::Context, window: egui::Window<'a>, layer: egui::LayerId, rect: Rect, screen: Rect, active: bool, restore: bool) -> egui::Window<'a> {
     if restore {
+        let last_became_visible_at = egui::AreaState::load(ctx, layer.id)
+            .and_then(|a| a.last_became_visible_at);
         ctx.memory_mut(|m| m.areas_mut().set_state(layer, egui::AreaState {
             pivot_pos: Some(rect.min),
             size: Some(rect.size()),
             interactable: active,
+            last_became_visible_at,
             ..Default::default()
         }));
     }
@@ -1781,7 +1784,7 @@ fn ov_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, win: Win, title
         });
     let s = app.overlay.win_mut(win);
     // Pinned windows lose their title row while the overlay is closed.
-    if active && let Some(response) = response {
+    if active && !ctx.will_discard() && let Some(response) = response {
         let actual = response.response.rect;
         let edited = !restore && previous.is_some_and(|old| old != actual)
             && (response.response.dragged() || resizing_window(ctx, layer));
