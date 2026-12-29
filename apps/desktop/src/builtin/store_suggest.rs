@@ -21,6 +21,8 @@ pub(super) const MAX_RECENT_SEARCH_CHARS: usize = 128;
 const EMPTY_ITEMS_SHOWN: usize = 4;
 /// How long to wait before retrying a failed empty-focus suggestion fetch.
 const EMPTY_RETRY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
+/// Minimum wait before retrying a failed empty-focus suggestion fetch on reopen.
+const EMPTY_MIN_RETRY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(5);
 
 enum EmptyPick {
     Recent(String),
@@ -75,7 +77,7 @@ impl Suggest {
         }
     }
 
-    fn set_open(&mut self, open: bool) {
+    pub(super) fn set_open(&mut self, open: bool) {
         if open && !self.open {
             self.retry_empty_on_open = true;
         }
@@ -101,28 +103,30 @@ fn should_fetch_slot(
     failed_at: &mut Option<std::time::Instant>,
     now: std::time::Instant,
     cooldown: std::time::Duration,
+    min_cooldown: std::time::Duration,
     force_retry: bool,
 ) -> bool {
     let Some(slot) = slot else {
         *failed_at = None;
         return true;
     };
-    match &*slot.lock().unwrap() {
+    let Ok(guard) = slot.lock() else {
+        *failed_at = None;
+        return true;
+    };
+    match &*guard {
         Load::Ready(_) | Load::Loading => {
             *failed_at = None;
             false
         }
         Load::Failed(_) => {
-            if force_retry {
-                *failed_at = None;
-                return true;
-            }
+            let effective = if force_retry { min_cooldown } else { cooldown };
             match *failed_at {
                 None => {
                     *failed_at = Some(now);
                     false
                 }
-                Some(t) if now.saturating_duration_since(t) >= cooldown => {
+                Some(t) if now.saturating_duration_since(t) >= effective => {
                     *failed_at = None;
                     true
                 }
@@ -134,7 +138,10 @@ fn should_fetch_slot(
 
 fn slot_state(slot: &Option<Shared<Vec<Item>>>) -> (Vec<Item>, bool) {
     let Some(slot) = slot else { return (Vec::new(), false) };
-    match &*slot.lock().unwrap() {
+    let Ok(guard) = slot.lock() else {
+        return (Vec::new(), false);
+    };
+    match &*guard {
         Load::Ready(v) => (v.clone(), false),
         Load::Loading => (Vec::new(), true),
         Load::Failed(_) => (Vec::new(), false),
@@ -181,7 +188,7 @@ impl Store {
         }
         let now_inst = std::time::Instant::now();
         let force_retry = std::mem::take(&mut self.suggest.retry_empty_on_open);
-        if should_fetch_slot(&self.suggest.popular, &mut self.suggest.popular_failed_at, now_inst, EMPTY_RETRY_COOLDOWN, force_retry) {
+        if should_fetch_slot(&self.suggest.popular, &mut self.suggest.popular_failed_at, now_inst, EMPTY_RETRY_COOLDOWN, EMPTY_MIN_RETRY_COOLDOWN, force_retry) {
             let api = self.api.clone();
             let f = Filters { sort: Sort::TopSellers, ..Default::default() };
             self.suggest.popular = Some(self.fetch(async move {
@@ -190,7 +197,7 @@ impl Store {
                     .map(|(items, _)| items.into_iter().map(query_card).collect())
             }));
         }
-        if should_fetch_slot(&self.suggest.discounted, &mut self.suggest.discounted_failed_at, now_inst, EMPTY_RETRY_COOLDOWN, force_retry) {
+        if should_fetch_slot(&self.suggest.discounted, &mut self.suggest.discounted_failed_at, now_inst, EMPTY_RETRY_COOLDOWN, EMPTY_MIN_RETRY_COOLDOWN, force_retry) {
             let api = self.api.clone();
             let f = Filters { sort: Sort::TopSellers, only_discounted: true, ..Default::default() };
             self.suggest.discounted = Some(self.fetch(async move {
@@ -614,32 +621,35 @@ mod tests {
     #[test]
     fn failed_empty_suggestion_retries_after_cooldown_or_reopen() {
         let cooldown = Duration::from_secs(30);
+        let min_cooldown = Duration::from_secs(5);
         let t0 = Instant::now();
         let mut failed_at = None;
 
         // Unfetched slot fetches immediately.
-        assert!(should_fetch_slot(&None, &mut failed_at, t0, cooldown, false));
+        assert!(should_fetch_slot(&None, &mut failed_at, t0, cooldown, min_cooldown, false));
 
         // Loading / Ready slots do not refetch and clear any prior failure timestamp.
         let loading = Some(Arc::new(Mutex::new(Load::Loading)));
         failed_at = Some(t0);
-        assert!(!should_fetch_slot(&loading, &mut failed_at, t0, cooldown, false));
+        assert!(!should_fetch_slot(&loading, &mut failed_at, t0, cooldown, min_cooldown, false));
         assert_eq!(failed_at, None);
 
         let ready = Some(Arc::new(Mutex::new(Load::Ready(Vec::new()))));
-        assert!(!should_fetch_slot(&ready, &mut failed_at, t0, cooldown, false));
+        assert!(!should_fetch_slot(&ready, &mut failed_at, t0, cooldown, min_cooldown, false));
 
         // Failed slot records failure timestamp first, waits during cooldown, then retries.
         let failed = Some(Arc::new(Mutex::new(Load::Failed("network down".into()))));
-        assert!(!should_fetch_slot(&failed, &mut failed_at, t0, cooldown, false));
+        assert!(!should_fetch_slot(&failed, &mut failed_at, t0, cooldown, min_cooldown, false));
         assert_eq!(failed_at, Some(t0));
-        assert!(!should_fetch_slot(&failed, &mut failed_at, t0 + Duration::from_secs(29), cooldown, false));
-        assert!(should_fetch_slot(&failed, &mut failed_at, t0 + cooldown, cooldown, false));
+        assert!(!should_fetch_slot(&failed, &mut failed_at, t0 + Duration::from_secs(29), cooldown, min_cooldown, false));
+        assert!(should_fetch_slot(&failed, &mut failed_at, t0 + cooldown, cooldown, min_cooldown, false));
         assert_eq!(failed_at, None);
 
-        // Reopening (force_retry = true) retries immediately even before cooldown expires.
-        assert!(!should_fetch_slot(&failed, &mut failed_at, t0, cooldown, false));
-        assert!(should_fetch_slot(&failed, &mut failed_at, t0 + Duration::from_secs(1), cooldown, true));
+        // Reopening (force_retry = true) respects the floor cooldown to avoid bursts.
+        assert!(!should_fetch_slot(&failed, &mut failed_at, t0, cooldown, min_cooldown, false));
+        assert!(!should_fetch_slot(&failed, &mut failed_at, t0 + Duration::from_secs(4), cooldown, min_cooldown, true));
+        assert_eq!(failed_at, Some(t0));
+        assert!(should_fetch_slot(&failed, &mut failed_at, t0 + min_cooldown, cooldown, min_cooldown, true));
         assert_eq!(failed_at, None);
     }
 

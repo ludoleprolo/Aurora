@@ -517,7 +517,7 @@ impl Store {
     fn open(&mut self, view: View) {
         self.trailer = None;
         self.micro = Default::default();
-        self.suggest.open = false;
+        self.suggest.set_open(false);
         if let View::App(_) | View::Discovery(_) = view {
             self.shot = 0;
             self.shot_centered = None;
