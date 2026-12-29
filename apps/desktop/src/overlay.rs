@@ -928,11 +928,12 @@ fn ingame_frame(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Actio
     if !app.overlay.pending_steam_links.is_empty() {
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
-    if close || app.overlay.take_shot_requested {
+    let requested = std::mem::take(&mut app.overlay.take_shot_requested);
+    if close || requested {
         app.overlay.open = false;
     }
     s.set_open(app.overlay.open);
-    if std::mem::take(&mut app.overlay.take_shot_requested) && !s.take_screenshot() {
+    if !s.update_screenshot(ctx, requested) {
         tracing::warn!("could not queue overlay screenshot request");
         app.toast(ctx.input(|i| i.time), t!("Couldn't save screenshot"), t!("Game disconnected during capture"));
     }

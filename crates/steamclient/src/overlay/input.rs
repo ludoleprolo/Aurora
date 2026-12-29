@@ -170,7 +170,10 @@ fn set_cursor_shape() {
 }
 
 fn modifiers() -> u8 {
-    let down = |vk: VIRTUAL_KEY| unsafe { GetKeyState(vk.0 as i32) } < 0;
+    modifier_mask(|vk| unsafe { GetKeyState(vk.0 as i32) } < 0)
+}
+
+fn modifier_mask(down: impl Fn(VIRTUAL_KEY) -> bool) -> u8 {
     let mut m = 0;
     if down(VK_SHIFT) {
         m |= wire::MOD_SHIFT;
@@ -249,10 +252,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
-fn screenshot_input(vk: u32, down: bool, repeat: bool) {
+fn screenshot_input(vk: u32, down: bool, repeat: bool, read_modifiers: impl FnOnce() -> u8) {
     let (mods, key) = super::screenshot_hotkey();
     if vk == key && super::screenshot_press(&SHOT_DOWN, down, repeat)
-        && modifiers() == mods && shared::with(|s| s.connected)
+        && read_modifiers() == mods && shared::with(|s| s.connected)
     {
         super::screenshot_key();
     }
@@ -271,7 +274,7 @@ unsafe fn ours(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> 
     if msg == WM_KILLFOCUS {
         SHOT_DOWN.store(false, Ordering::Relaxed);
     } else if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP) {
-        screenshot_input(wp.0 as u32, matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN), lp.0 & (1 << 30) != 0);
+        screenshot_input(wp.0 as u32, matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN), lp.0 & (1 << 30) != 0, modifiers);
     }
     // Shift+Tab, on key down only (not repeats).
     if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && wp.0 as u16 == VK_TAB.0 && lp.0 & (1 << 30) == 0 && unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 && unsafe { GetKeyState(VK_CONTROL.0 as i32) } >= 0 && shift_tab(open) {
@@ -282,7 +285,9 @@ unsafe fn ours(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> 
         if let Some((vk, down)) = unsafe { raw_key(lp) } {
             // RIM_INPUT only, never background input from RIDEV_INPUTSINK.
             if wp.0 == 0 {
-                screenshot_input(vk as u32, down, false);
+                screenshot_input(vk as u32, down, false, || {
+                    modifier_mask(|key| unsafe { GetAsyncKeyState(key.0 as i32) } < 0)
+                });
             }
             if vk == VK_SHIFT.0 || vk == VK_LSHIFT.0 || vk == VK_RSHIFT.0 {
                 RAW_SHIFT_DOWN.store(down, Ordering::Relaxed);

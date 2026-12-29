@@ -118,6 +118,36 @@ fn screenshot_press_deduplicates_raw_and_legacy_events() {
     assert!(screenshot_press(&held, true, false));
 }
 
+// Pipe messages may arrive together between two slow game frames.
+// BitBlt reads the previous presentation, so leave one presentation clear.
+#[cfg(any(windows, test))]
+#[derive(Default, Debug, PartialEq)]
+enum OverlayShot {
+    #[default]
+    Idle,
+    Clear,
+    Capture,
+}
+
+#[cfg(any(windows, test))]
+impl OverlayShot {
+    fn on_present(&mut self) -> Self {
+        let phase = std::mem::take(self);
+        if phase == Self::Clear {
+            *self = Self::Capture;
+        }
+        phase
+    }
+}
+
+#[test]
+fn overlay_screenshot_waits_for_a_clear_present() {
+    let mut shot = OverlayShot::Clear;
+    assert_eq!(shot.on_present(), OverlayShot::Clear);
+    assert_eq!(shot.on_present(), OverlayShot::Capture);
+    assert_eq!(shot.on_present(), OverlayShot::Idle);
+}
+
 /// The screenshot hotkey was pressed: hooked games get `ScreenshotRequested`,
 /// otherwise the active renderer captures the next frame.
 pub fn screenshot_key() {
@@ -242,7 +272,7 @@ fn post_activated(open: bool, by_user: bool) {
 #[cfg(windows)]
 mod shared {
     use super::wire::{self, FromGame, Input, ToGame};
-    use super::{Frame, TexOp};
+    use super::{Frame, OverlayShot, TexOp};
     use std::sync::{Arc, Condvar, Mutex, MutexGuard};
     use std::time::Duration;
 
@@ -253,6 +283,7 @@ mod shared {
         pub open: bool,
         pub size: (u32, u32),
         pub frame: Option<Arc<Frame>>,
+        overlay_shot: OverlayShot,
         pub tex_ops: Vec<TexOp>,
         pub out: Vec<FromGame>,
         pub input: Vec<Input>,
@@ -309,10 +340,18 @@ mod shared {
     pub fn take_for_present() -> (Vec<TexOp>, Option<Arc<Frame>>) {
         // All five Windows backends pass here even with the overlay closed.
         // None implements GPU readback, so use the asynchronous window capture.
+        let (ops, frame, phase) = with(|s| {
+            let phase = s.overlay_shot.on_present();
+            let frame = if phase == OverlayShot::Idle { s.frame.clone() } else { None };
+            (std::mem::take(&mut s.tex_ops), frame, phase)
+        });
+        if phase == OverlayShot::Capture {
+            super::screenshot_key();
+        }
         if super::SHOT.swap(false, std::sync::atomic::Ordering::Relaxed) {
             crate::screenshots::capture_window();
         }
-        with(|s| (std::mem::take(&mut s.tex_ops), s.frame.clone()))
+        (ops, frame)
     }
 
     /// Open or close. `tell_app` is false when the app asked for it.
@@ -372,6 +411,7 @@ mod shared {
         set_open(false, false, false);
         with(|s| {
             s.connected = false;
+            s.overlay_shot = OverlayShot::Idle;
             s.frame = None;
             s.input.clear();
             s.out.clear();
@@ -389,7 +429,7 @@ mod shared {
             }),
             ToGame::SetOpen(open) => set_open(open, false, false),
             ToGame::Config { overlay_mods, overlay_vk, shot_mods, shot_vk } => super::set_hotkeys(overlay_mods, overlay_vk, shot_mods, shot_vk),
-            ToGame::TakeScreenshot => super::screenshot_key(),
+            ToGame::TakeScreenshot => with(|s| s.overlay_shot = OverlayShot::Clear),
         }
         Ok(())
     }
