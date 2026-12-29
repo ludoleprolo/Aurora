@@ -87,21 +87,66 @@ fn send(rt: &Runtime, title: String, body: String) {
 }
 
 async fn notify(title: &str, body: &str) -> zbus::Result<()> {
-    static SESSION: tokio::sync::OnceCell<zbus::Connection> = tokio::sync::OnceCell::const_new();
-    let conn = SESSION.get_or_try_init(zbus::Connection::session).await?;
+    #[derive(Default)]
+    struct Session {
+        generation: u64,
+        conn: Option<zbus::Connection>,
+    }
+
+    static SESSION: std::sync::LazyLock<tokio::sync::Mutex<Session>> =
+        std::sync::LazyLock::new(|| tokio::sync::Mutex::new(Session::default()));
+
     let actions: &[&str] = &[];
-    let hints = HashMap::<&str, zbus::zvariant::Value>::new();
     // Notification servers may interpret the body as markup.
     let body = body.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-    conn.call_method(
-        Some("org.freedesktop.Notifications"),
-        "/org/freedesktop/Notifications",
-        Some("org.freedesktop.Notifications"),
-        "Notify",
-        &("Aurora", 0u32, "", title, body, actions, hints, -1i32),
-    )
-    .await?;
+
+    for attempt in 0..2 {
+        let (generation, conn) = {
+            let mut guard = SESSION.lock().await;
+            if let Some(conn) = guard.conn.clone() {
+                (guard.generation, conn)
+            } else {
+                let conn = zbus::Connection::session().await?;
+                guard.generation = guard.generation.wrapping_add(1);
+                guard.conn = Some(conn.clone());
+                (guard.generation, conn)
+            }
+        };
+        let hints = HashMap::<&str, zbus::zvariant::Value>::new();
+        match conn
+            .call_method(
+                Some("org.freedesktop.Notifications"),
+                "/org/freedesktop/Notifications",
+                Some("org.freedesktop.Notifications"),
+                "Notify",
+                &("Aurora", 0u32, "", title, body.as_str(), actions, hints, -1i32),
+            )
+            .await
+        {
+            Ok(_) => return Ok(()),
+            Err(err) if is_connection_error(&err) => {
+                // Only invalidate if another task has not already replaced this connection.
+                let mut guard = SESSION.lock().await;
+                if guard.generation == generation {
+                    guard.conn = None;
+                }
+                if attempt == 1 {
+                    return Err(err);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
     Ok(())
+}
+
+fn is_connection_error(err: &zbus::Error) -> bool {
+    match err {
+        zbus::Error::InputOutput(_) | zbus::Error::InvalidReply | zbus::Error::Failure(_) => true,
+        zbus::Error::MethodError(name, _, _) => name.as_str() == "org.freedesktop.DBus.Error.Disconnected",
+        zbus::Error::FDO(err) => matches!(err.as_ref(), zbus::fdo::Error::Disconnected(_) | zbus::fdo::Error::IOError(_)),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
