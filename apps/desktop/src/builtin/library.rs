@@ -1308,7 +1308,7 @@ impl Library {
 
     fn filtered<'a>(&self, ctx: &'a Ctx) -> Vec<Entry<'a>> {
         let mut items = entries(ctx.state, ctx.local);
-        let q = self.search.to_lowercase();
+        let q = self.search.trim().to_lowercase();
         let mut playtime = HashMap::new();
         if self.adv.play.iter().any(|p| *p >= 2)
             && let Some(Ok(games)) = ctx.state.player_games.get(&ctx.state.steam_id)
@@ -1319,7 +1319,7 @@ impl Library {
             }
         }
         items.retain(|e| {
-            (model::contains_ignore_case(e.name, &q))
+            (q.is_empty() || model::contains_ignore_case(e.name, &q) || store::fuzzy::fuzzy_matches(&q, e.name))
                 && match self.filter {
                     Filter::All => true,
                     Filter::Installed => e.installed.is_some(),
