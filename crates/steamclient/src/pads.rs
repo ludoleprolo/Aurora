@@ -11,10 +11,11 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
+use crate::input::{ActivatorBinding, PressState, activators};
 use crate::legacy::{self, Sample};
 use crate::pads_shm::{self, GUIDE, MappedShm, Shared, State};
 use std::collections::VecDeque;
-use vdf::controller::LegacyMap;
+use vdf::controller::{Control, LayoutDocument, LegacyMap, Output};
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
@@ -606,19 +607,63 @@ static KEYSTROKES: LazyLock<Mutex<KeystrokeTracker>> = LazyLock::new(|| Mutex::n
 
 // ------------------------------------------------------- the game's XInput
 
+struct TimedButtons {
+    control: Control,
+    bindings: Vec<ActivatorBinding<u16>>,
+    slots: [PressState; 4],
+}
+
 #[derive(Default)]
-struct LegacyState {
+pub(crate) struct LegacyState {
     map: LegacyMap,
+    timed: Vec<TimedButtons>,
     packets: [Option<Pad>; 4],
     revision: u64,
 }
 
 static LEGACY: LazyLock<Mutex<LegacyState>> = LazyLock::new(|| Mutex::new(LegacyState::default()));
 
-pub(crate) fn set_legacy_map(map: LegacyMap) {
+impl LegacyState {
+    pub(crate) fn compile(doc: &LayoutDocument) -> Self {
+        let (mut map, inputs) = doc.legacy_map_with_inputs();
+        let mut timed = Vec::new();
+        for (control, input) in inputs {
+            let bindings = activators(input, |output| match output {
+                Output::Pad(target) if target.button() != 0 => Some(target.button()),
+                _ => None,
+            });
+            if bindings.iter().any(ActivatorBinding::timed) {
+                // Keep the source in the map so remap still clears its raw bit.
+                if let Some(outputs) = map.0.get_mut(&control) {
+                    outputs.retain(|o| !matches!(o, Output::Pad(target) if target.button() != 0));
+                }
+                timed.push(TimedButtons { control, bindings, slots: [PressState::default(); 4] });
+            }
+        }
+        Self { map, timed, ..Self::default() }
+    }
+
+    pub(crate) fn remap(&mut self, slot: usize, sample: Sample, now: Instant) -> Pad {
+        let mut mapped = legacy::remap(sample, &self.map);
+        for input in &mut self.timed {
+            let state = &mut input.slots[slot];
+            *state = state.update(sample.pressed(input.control), now);
+            for binding in &input.bindings {
+                for button in state.active(binding) {
+                    mapped.buttons |= button;
+                }
+            }
+        }
+        mapped
+    }
+}
+
+pub(crate) fn set_legacy_map(doc: Option<&LayoutDocument>) {
+    let mut next = doc.map(LegacyState::compile).unwrap_or_default();
     let mut legacy = LEGACY.lock().unwrap_or_else(|e| e.into_inner());
-    legacy.map = map;
-    legacy.revision = legacy.revision.wrapping_add(1);
+    next.packets = legacy.packets;
+    next.revision = legacy.revision.wrapping_add(1);
+    *legacy = next;
 }
 
 #[cfg(windows)]
@@ -652,7 +697,7 @@ fn translated(i: usize, sample: Sample, family: u8) -> Pad {
     if state.map.0.is_empty() && previous.is_none() {
         return sample.pad;
     }
-    let mut mapped = legacy::remap(sample, &state.map);
+    let mut mapped = state.remap(i, sample, Instant::now());
     if let Some(previous) = previous {
         mapped.packet = previous.packet;
         if mapped != previous {
@@ -753,7 +798,14 @@ fn serve_get_state(i: u32, out: *mut Pad, ex: bool, real_fn: Option<GetState>, b
             unsafe { out.write_unaligned(p) };
             ERROR_SUCCESS
         }
-        None => r,
+        None => {
+            // A new controller in this slot must not inherit a held button.
+            let mut state = LEGACY.lock().unwrap_or_else(|e| e.into_inner());
+            for input in &mut state.timed {
+                input.slots[i as usize] = PressState::default();
+            }
+            r
+        }
     }
 }
 
