@@ -139,27 +139,48 @@ pub fn max_distance(query_len: usize) -> usize {
     }
 }
 
+/// Pre-normalized query for matching against many candidates.
+pub struct FuzzyQuery {
+    lower: String,
+    chars: Vec<char>,
+    limit: usize,
+}
+
+impl FuzzyQuery {
+    /// Returns `None` when `query` is empty or whitespace-only.
+    pub fn new(query: &str) -> Option<Self> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let lower = trimmed.to_lowercase();
+        let chars: Vec<char> = lower.chars().collect();
+        let limit = max_distance(chars.len());
+        Some(Self { lower, chars, limit })
+    }
+
+    pub fn matches(&self, candidate: &str) -> bool {
+        if model::contains_ignore_case(candidate, &self.lower) {
+            return true;
+        }
+        if self.limit == 0 {
+            return false;
+        }
+        let c = lowercase_chars(candidate);
+        if c.is_empty() {
+            return false;
+        }
+        distance_pair(&self.chars, &c).0 <= self.limit
+    }
+}
+
 /// Whether `candidate` matches `query` either as a case-insensitive substring
 /// or within the typo tolerance threshold.
 pub fn fuzzy_matches(query: &str, candidate: &str) -> bool {
-    let q_trimmed = query.trim();
-    if q_trimmed.is_empty() {
+    let Some(q) = FuzzyQuery::new(query) else {
         return true;
-    }
-    let q_lower = q_trimmed.to_lowercase();
-    if model::contains_ignore_case(candidate, &q_lower) {
-        return true;
-    }
-    let q: Vec<char> = q_lower.chars().collect();
-    let limit = max_distance(q.len());
-    if limit == 0 {
-        return false;
-    }
-    let c = lowercase_chars(candidate);
-    if c.is_empty() {
-        return false;
-    }
-    distance_pair(&q, &c).0 <= limit
+    };
+    q.matches(candidate)
 }
 
 /// Sort `items` in place by fuzzy proximity to `query` (closest match first).
@@ -247,5 +268,13 @@ mod tests {
         let mut names = vec!["Battlefleet Gothic", "Battlefield 2042", "Battlefield"];
         sort_by_distance("Battlefild", &mut names, |s| s);
         assert_eq!(names, vec!["Battlefield", "Battlefield 2042", "Battlefleet Gothic"]);
+    }
+
+    #[test]
+    fn fuzzy_query_reuses_normalized_query() {
+        assert!(FuzzyQuery::new("   ").is_none());
+        let q = FuzzyQuery::new("  Cyberpnk  ").unwrap();
+        assert!(q.matches("Cyberpunk 2077"));
+        assert!(!q.matches("Hades"));
     }
 }
