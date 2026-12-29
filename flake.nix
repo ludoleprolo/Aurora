@@ -22,11 +22,14 @@
           inherit (pkgs) lib;
 
           runtimeLibs = with pkgs; [
+            cairo
             dbus
             glib
             gtk3
+            gtk4
             libGL
             libadwaita
+            libayatana-appindicator
             libpulseaudio
             libx11
             libxcb
@@ -51,6 +54,7 @@
             cmake
             makeWrapper
             ninja
+            patchelf
             pkg-config
           ];
 
@@ -69,13 +73,12 @@
             sdl3
             systemdLibs
             wayland
-            xdotool
           ];
         in
         pkgs.rustPlatform.buildRustPackage {
           pname = "aurora";
           inherit version;
-          src = ./.;
+          src = lib.cleanSource ./.;
 
           cargoLock.lockFile = ./Cargo.lock;
 
@@ -92,6 +95,9 @@
             "html_helper"
           ];
 
+          # Mirror the Linux release workflow test set (.github/workflows/build.yml
+          # and release.yml), excluding steamclient (Windows DLL) and crates
+          # outside that release check.
           cargoTestFlags = [
             "-p"
             "i18n"
@@ -113,6 +119,9 @@
 
           inherit nativeBuildInputs buildInputs;
 
+          # Note: Windows steamclient64.dll / steamclient32.dll (used for Proton
+          # games) are not cross-compiled by this flake, so Windows games
+          # launched through Proton fall back to NoSteam.
           postInstall = ''
             release_dir="target/${pkgs.stdenv.hostPlatform.rust.rustcTarget}/release"
             if [ ! -f "$release_dir/libVkLayer_aurora_overlay.so" ]; then
@@ -130,11 +139,10 @@
             ln -s "$out/lib/aurora/libVkLayer_aurora_overlay.so" "$out/lib/libVkLayer_aurora_overlay.so"
             ln -s "$out/lib/aurora/libaurora_htmlsurface.so" "$out/lib/libaurora_htmlsurface.so"
 
-            wrapProgram "$out/lib/aurora/aurora-html-helper" \
-              --prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath htmlHelperLibs}"
-
+            # Only extend PATH for ffmpeg; runtime dlopen'd libraries are added
+            # via RPATH in postFixup so LD_LIBRARY_PATH never leaks into games
+            # or Proton processes launched by Aurora.
             makeWrapper "$out/lib/aurora/aurora" "$out/bin/aurora" \
-              --prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath runtimeLibs}" \
               --prefix PATH : "${lib.makeBinPath [ pkgs.ffmpeg ]}"
 
             install -d "$out/share/vulkan/implicit_layer.d"
@@ -166,6 +174,16 @@
               "$out/share/icons/hicolor/256x256/apps/io.github.mollie2999.Aurora.png"
             install -Dm644 LICENSE "$out/share/licenses/aurora/LICENSE"
             install -Dm644 README.md "$out/share/doc/aurora/README.md"
+          '';
+
+          # Run after fixupPhase so shrink-rpath does not strip libraries that
+          # are loaded via dlopen rather than listed in DT_NEEDED (GTK3/4,
+          # Cairo, libadwaita, AppIndicator, SDL3, Vulkan, Wayland/X11,
+          # WebKit2GTK). Using RPATH avoids leaking LD_LIBRARY_PATH to child
+          # games and Proton processes.
+          postFixup = ''
+            patchelf --add-rpath "${lib.makeLibraryPath runtimeLibs}" "$out/lib/aurora/aurora"
+            patchelf --add-rpath "${lib.makeLibraryPath htmlHelperLibs}" "$out/lib/aurora/aurora-html-helper"
           '';
 
           meta = {
@@ -202,11 +220,14 @@
         let
           pkgs = nixpkgs.legacyPackages.${system};
           runtimeLibs = with pkgs; [
+            cairo
             dbus
             glib
             gtk3
+            gtk4
             libGL
             libadwaita
+            libayatana-appindicator
             libpulseaudio
             libx11
             libxcb
@@ -228,6 +249,7 @@
               cargo
               clippy
               cmake
+              ffmpeg
               ninja
               pkg-config
               rust-analyzer
@@ -250,7 +272,6 @@
               sdl3
               systemdLibs
               wayland
-              xdotool
             ];
 
             LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath runtimeLibs;
