@@ -114,8 +114,8 @@ fn windows_mode(app: &OwnedApp, install_dir: &Path) -> LaunchMode {
     }
     // Script launchers can spawn either architecture.
     match pe_is_64bit(&exe) {
-        Some(is64) if steamclient_dll(is64).is_none() => LaunchMode::NoSteam { reason: missing_steamclient(is64) },
-        None if steamclient_dll(true).is_none() && steamclient_dll(false).is_none() => LaunchMode::NoSteam { reason: missing_steamclient(true) },
+        Some(is64) if steamclient_dll(is64).is_none() => LaunchMode::NoSteam { reason: missing_steamclient(Some(is64)) },
+        None if steamclient_dll(true).is_none() && steamclient_dll(false).is_none() => LaunchMode::NoSteam { reason: missing_steamclient(None) },
         _ => LaunchMode::Aurora,
     }
 }
@@ -445,8 +445,20 @@ pub(crate) fn expected_steamclient(is64: bool) -> PathBuf {
         .unwrap_or_else(|| name.into())
 }
 
-pub(crate) fn missing_steamclient(is64: bool) -> String {
-    format!("Missing or incompatible steamclient DLL at {}. Check the override or reinstall Aurora.", expected_steamclient(is64).display())
+pub(crate) fn expected_steamclients(bitness: Option<bool>) -> Vec<PathBuf> {
+    match bitness {
+        Some(is64) => vec![expected_steamclient(is64)],
+        None => vec![expected_steamclient(true), expected_steamclient(false)],
+    }
+}
+
+pub(crate) fn missing_steamclient(bitness: Option<bool>) -> String {
+    let paths = expected_steamclients(bitness)
+        .into_iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(" or ");
+    format!("Missing or incompatible steamclient DLL at {paths}. Check the override or reinstall Aurora.")
 }
 
 // Legacy DLL loaders expect DOS drive paths. Keep UNC and device namespaces intact.
@@ -1775,6 +1787,13 @@ pub(crate) fn run_through_host_cancellable(
     // the host (and Valve's own DLLs) while the game runs.
     #[cfg(windows)]
     let active = HostRegistry::point_at(host.id(), &root, model::account_id(steam_id));
+    #[cfg(windows)]
+    if active.is_none() {
+        tracing::warn!(
+            root = %root.display(),
+            "ActiveProcess registry entry not updated: no valid steamclient64.dll or steamclient.dll found"
+        );
+    }
     // Linux: newer steam_api checks that ~/.steam/steam.pid names a live
     // process before it connects ("did not locate a running instance of
     // Steam": the Paradox Launcher of Cities: Skylines); name the host.
@@ -4139,6 +4158,39 @@ mod tests {
         for code in [None, Some(0), Some(1)] {
             assert!(dll_exit_diagnostic(code, 123, &[path]).is_none());
         }
+    }
+
+    #[test]
+    fn unknown_bitness_reports_both_expected_steamclients() {
+        let expected = expected_steamclients(None);
+        assert_eq!(expected, vec![expected_steamclient(true), expected_steamclient(false)]);
+        assert_eq!(expected_steamclients(Some(true)), vec![expected_steamclient(true)]);
+        assert_eq!(expected_steamclients(Some(false)), vec![expected_steamclient(false)]);
+        let refs: Vec<&Path> = expected.iter().map(PathBuf::as_path).collect();
+        let diag = dll_exit_diagnostic(Some(0xC0000135u32 as i32), 456, &refs).unwrap();
+        assert!(diag.contains(&format!("{} / {}", expected[0].display(), expected[1].display())));
+        assert_eq!(
+            missing_steamclient(None),
+            format!(
+                "Missing or incompatible steamclient DLL at {} or {}. Check the override or reinstall Aurora.",
+                expected[0].display(),
+                expected[1].display()
+            )
+        );
+        assert_eq!(
+            missing_steamclient(Some(true)),
+            format!(
+                "Missing or incompatible steamclient DLL at {}. Check the override or reinstall Aurora.",
+                expected[0].display()
+            )
+        );
+        assert_eq!(
+            missing_steamclient(Some(false)),
+            format!(
+                "Missing or incompatible steamclient DLL at {}. Check the override or reinstall Aurora.",
+                expected[1].display()
+            )
+        );
     }
 
     #[test]
