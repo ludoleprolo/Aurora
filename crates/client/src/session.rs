@@ -496,9 +496,11 @@ fn cloud_lock(account: SteamId, app: AppId) -> std::sync::Arc<tokio::sync::Mutex
 /// How often to ask Steam for new game builds while signed in.
 const LIBRARY_REFRESH: Duration = Duration::from_secs(60 * 60);
 
-fn missing_app_error(app_id: AppId, library_loaded: bool, loading_message: &str) -> String {
+fn missing_app_error(app_id: AppId, library_loaded: bool, link: Link, loading_message: &str) -> String {
     if library_loaded {
         format!("This account does not own app {app_id}.")
+    } else if link == Link::Offline {
+        "Cannot launch this app while offline: it is not in your cached library.".into()
     } else {
         loading_message.into()
     }
@@ -3294,7 +3296,7 @@ impl Online {
             return Ok(());
         }
         let Some(app) = self.apps.get(&app_id) else {
-            let error = missing_app_error(app_id, self.apps_fresh, "Library is still loading, try again in a moment");
+            let error = missing_app_error(app_id, self.apps_fresh, self.link, "Library is still loading, try again in a moment");
             sink(Event::Error(error));
             return Ok(());
         };
@@ -4580,10 +4582,14 @@ mod invite_tests {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn missing_app_only_reports_loading_until_the_library_arrives() {
+    fn missing_app_reports_loading_offline_or_unowned() {
         let loading = "Library is still loading, try again in a moment";
-        assert_eq!(super::missing_app_error(223850, false, loading), loading);
-        assert_eq!(super::missing_app_error(223850, true, loading), "This account does not own app 223850.");
+        let offline = "Cannot launch this app while offline: it is not in your cached library.";
+        assert_eq!(super::missing_app_error(223850, false, crate::Link::Online, loading), loading);
+        assert_eq!(super::missing_app_error(223850, false, crate::Link::Reconnecting { attempt: 1, retry_in: 5 }, loading), loading);
+        assert_eq!(super::missing_app_error(223850, false, crate::Link::Offline, loading), offline);
+        assert_eq!(super::missing_app_error(223850, true, crate::Link::Online, loading), "This account does not own app 223850.");
+        assert_eq!(super::missing_app_error(223850, true, crate::Link::Offline, loading), "This account does not own app 223850.");
     }
 
     #[test]

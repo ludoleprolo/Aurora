@@ -1288,7 +1288,7 @@ impl Library {
     /// off (globally, or "only when I launch it" for the game).
     fn auto_update(&mut self, ctx: &mut Ctx) {
         let on = self.flags.as_ref().is_some_and(|f| f.lock().unwrap().auto_updates);
-        if !on || ctx.state.apps.is_none() {
+        if !on || !ctx.state.apps_fresh || ctx.state.apps.is_none() {
             return;
         }
         let due: Vec<(AppId, std::path::PathBuf)> = ctx
