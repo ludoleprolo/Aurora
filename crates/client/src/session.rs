@@ -3530,7 +3530,7 @@ impl Online {
         tokio::task::spawn_blocking(move || {
             let _code = launch::wait_in_dir_cancellable(&dir_owned, child, Some(&stop_flag));
             #[cfg(windows)]
-            if let Some(message) = launch::dll_exit_diagnostic(_code, app_id, &expected) {
+            if let Some(message) = launch::dll_exit_diagnostic(_code, app_id, &[&expected]) {
                 sink(Event::Error(message));
             }
             let _ = tx.send((app_id, None));

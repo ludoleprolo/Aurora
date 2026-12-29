@@ -449,11 +449,22 @@ pub(crate) fn missing_steamclient(is64: bool) -> String {
     format!("Missing or incompatible steamclient DLL at {}. Check the override or reinstall Aurora.", expected_steamclient(is64).display())
 }
 
+// Legacy DLL loaders expect DOS drive paths. Keep UNC and device namespaces intact.
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    if let Some(rest) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        if matches!(rest.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic()) {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
 fn validated_steamclient(path: &Path, is64: bool) -> Option<PathBuf> {
     let canonical = path.canonicalize().ok().filter(|p| p.is_file());
     let bitness = canonical.as_deref().and_then(pe_is_64bit);
     if let Some(dll) = canonical.filter(|_| bitness == Some(is64)) {
-        tracing::info!(path = %dll.display(), pe_is_64bit = ?bitness, "validated steamclient");
+        let dll = strip_verbatim_prefix(&dll);
+        tracing::debug!(path = %dll.display(), pe_is_64bit = ?bitness, "validated steamclient");
         Some(dll)
     } else {
         tracing::warn!(path = %path.display(), pe_is_64bit = ?bitness, expected_64bit = is64, "missing or incompatible steamclient");
@@ -478,14 +489,15 @@ fn find_steamclient(is64: bool, dir: Option<&Path>, override_path: Option<PathBu
 
 // STATUS_DLL_NOT_FOUND identifies neither the missing library nor DRM.
 #[cfg(any(windows, test))]
-pub(crate) fn dll_exit_diagnostic(code: Option<i32>, app_id: AppId, expected: &Path) -> Option<String> {
+pub(crate) fn dll_exit_diagnostic(code: Option<i32>, app_id: AppId, expected: &[&Path]) -> Option<String> {
     if code.map(|c| c as u32) != Some(0xC0000135) {
         return None;
     }
     let message = format!(
         "Game {app_id} exited with 0xC0000135 (STATUS_DLL_NOT_FOUND). Check {} and the game's other DLL dependencies. \
          If the game requires Steam DRM, try official Steam (OfficialSteam) or add {app_id} on its own line to {} and restart Aurora.",
-        expected.display(), steam_drm_file().display()
+        expected.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(" / "),
+        steam_drm_file().display()
     );
     tracing::warn!("{message}");
     Some(message)
@@ -1246,7 +1258,7 @@ pub fn repair_registry() {
         return;
     }
     let Some(root) = win::reg_string("Software\\Valve\\Steam", "SteamPath") else { return };
-    let root = PathBuf::from(root.replace('/', "\\"));
+    let root = strip_verbatim_prefix(Path::new(&root.replace('/', "\\")));
     let pid = win::reg_dword(ACTIVE, "pid").unwrap_or(0);
     if win::is_alive(pid) {
         return;
@@ -1254,11 +1266,11 @@ pub fn repair_registry() {
     let mut fixed = false;
     for (value, file) in [("SteamClientDll64", "steamclient64.dll"), ("SteamClientDll", "steamclient.dll")] {
         let Some(dll) = win::reg_string(ACTIVE, value) else { continue };
-        let in_steam = dll.to_lowercase().starts_with(&root.to_string_lossy().to_lowercase());
+        let dll = strip_verbatim_prefix(Path::new(&dll.replace('/', "\\")));
+        let in_steam = Path::new(&dll.to_string_lossy().to_lowercase()).starts_with(root.to_string_lossy().to_lowercase());
         if !in_steam {
             let Some(path) = validated_steamclient(&root.join(file), value == "SteamClientDll64") else { continue };
-            // Windows canonical paths may have a verbatim prefix absent from SteamPath.
-            if Path::new(&dll) != path && win::set_string(ACTIVE, value, &path.to_string_lossy()).is_ok() {
+            if dll != path && win::set_string(ACTIVE, value, &path.to_string_lossy()).is_ok() {
                 fixed = true;
             }
         }
@@ -1812,8 +1824,14 @@ pub(crate) fn run_through_host_cancellable(
     }
     #[cfg(windows)]
     {
-        let file = if exe_is_64bit(app, install_dir) == Some(false) { "steamclient.dll" } else { "steamclient64.dll" };
-        if let Some(message) = dll_exit_diagnostic(_code, app.app_id, &root.join(file)) {
+        let dll64 = root.join("steamclient64.dll");
+        let dll32 = root.join("steamclient.dll");
+        let expected: &[&Path] = match exe_is_64bit(app, install_dir) {
+            Some(true) => &[&dll64],
+            Some(false) => &[&dll32],
+            None => &[&dll64, &dll32],
+        };
+        if let Some(message) = dll_exit_diagnostic(_code, app.app_id, expected) {
             return Err(message);
         }
     }
@@ -2203,18 +2221,21 @@ struct HostRegistry {
 
 #[cfg(windows)]
 impl HostRegistry {
-    fn point_at(pid: u32, root: &Path, account_id: u32) -> HostRegistry {
-        let saved = Saved {
-            pid: win::reg_dword(ACTIVE, "pid"),
-            user: win::reg_dword(ACTIVE, "ActiveUser"),
-            dll64: win::reg_string(ACTIVE, "SteamClientDll64"),
-            dll32: win::reg_string(ACTIVE, "SteamClientDll"),
-        };
+    fn point_at(pid: u32, root: &Path, account_id: u32) -> Option<HostRegistry> {
         let ours = Saved {
             pid: Some(pid),
             user: Some(account_id),
             dll64: validated_steamclient(&root.join("steamclient64.dll"), true).map(|p| p.to_string_lossy().into_owned()),
             dll32: validated_steamclient(&root.join("steamclient.dll"), false).map(|p| p.to_string_lossy().into_owned()),
+        };
+        if ours.dll64.is_none() && ours.dll32.is_none() {
+            return None;
+        }
+        let saved = Saved {
+            pid: win::reg_dword(ACTIVE, "pid"),
+            user: win::reg_dword(ACTIVE, "ActiveUser"),
+            dll64: win::reg_string(ACTIVE, "SteamClientDll64"),
+            dll32: win::reg_string(ACTIVE, "SteamClientDll"),
         };
         let _ = win::set_dword(ACTIVE, "pid", pid);
         let _ = win::set_dword(ACTIVE, "ActiveUser", account_id);
@@ -2224,7 +2245,7 @@ impl HostRegistry {
         if let Some(path) = &ours.dll32 {
             let _ = win::set_string(ACTIVE, "SteamClientDll", path);
         }
-        HostRegistry { saved, ours }
+        Some(HostRegistry { saved, ours })
     }
 }
 
@@ -4062,6 +4083,20 @@ mod tests {
     }
 
     #[test]
+    fn strip_verbatim_prefix_only_strips_absolute_drive_paths() {
+        assert_eq!(strip_verbatim_prefix(Path::new(r"\\?\C:\Steam\steamclient64.dll")), Path::new(r"C:\Steam\steamclient64.dll"));
+        for unchanged in [
+            r"\\?\UNC\server\share\dll",
+            r"\\?\C:relative.dll",
+            r"\\?\Volume{abc}\dll",
+            r"C:\Steam\steamclient64.dll",
+            "/usr/lib/steamclient.so",
+        ] {
+            assert_eq!(strip_verbatim_prefix(Path::new(unchanged)).as_os_str(), unchanged);
+        }
+    }
+
+    #[test]
     fn steamclient_requires_a_file_of_the_requested_architecture() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
@@ -4069,10 +4104,10 @@ mod tests {
         let dll = dir.join("steamclient.dll");
         std::fs::write(&dll, make_pe(0x014c, 0x10b)).unwrap();
         assert_eq!(find_steamclient(true, Some(dir), None), None);
-        assert_eq!(find_steamclient(false, Some(dir), None), Some(dll.canonicalize().unwrap()));
+        assert_eq!(find_steamclient(false, Some(dir), None), Some(strip_verbatim_prefix(&dll.canonicalize().unwrap())));
         std::fs::write(&dll, make_pe(0x8664, 0x20b)).unwrap();
         assert_eq!(find_steamclient(false, Some(dir), None), None);
-        assert_eq!(find_steamclient(true, Some(dir), None), Some(dll.canonicalize().unwrap()));
+        assert_eq!(find_steamclient(true, Some(dir), None), Some(strip_verbatim_prefix(&dll.canonicalize().unwrap())));
     }
 
     #[test]
@@ -4084,23 +4119,25 @@ mod tests {
         assert_eq!(steamclient_env_var(false), "STEAMINRUST_STEAMCLIENT32");
         let custom = dir.join("./custom.dll");
         std::fs::write(&bundled, make_pe(0x8664, 0x20b)).unwrap();
-        assert_eq!(find_steamclient(true, Some(dir), None), Some(bundled.canonicalize().unwrap()));
+        assert_eq!(find_steamclient(true, Some(dir), None), Some(strip_verbatim_prefix(&bundled.canonicalize().unwrap())));
         assert_eq!(find_steamclient(true, Some(dir), Some(custom.clone())), None);
         std::fs::write(&custom, make_pe(0x014c, 0x10b)).unwrap();
         assert_eq!(find_steamclient(true, Some(dir), Some(custom.clone())), None);
         std::fs::write(&custom, make_pe(0x8664, 0x20b)).unwrap();
-        assert_eq!(find_steamclient(true, Some(dir), Some(custom.clone())), Some(custom.canonicalize().unwrap()));
+        assert_eq!(find_steamclient(true, Some(dir), Some(custom.clone())), Some(strip_verbatim_prefix(&custom.canonicalize().unwrap())));
     }
 
     #[test]
     fn dll_not_found_diagnostic_suggests_steam_only_for_matching_status() {
         let path = Path::new("Aurora/steamclient64.dll");
-        let message = dll_exit_diagnostic(Some(0xC0000135u32 as i32), 123, path).unwrap();
+        let message = dll_exit_diagnostic(Some(0xC0000135u32 as i32), 123, &[path]).unwrap();
         for detail in ["0xC0000135", "STATUS_DLL_NOT_FOUND", "Aurora/steamclient64.dll", "OfficialSteam", "123", "steam-drm-apps.txt"] {
             assert!(message.contains(detail));
         }
+        let both = dll_exit_diagnostic(Some(0xC0000135u32 as i32), 123, &[path, Path::new("Aurora/steamclient.dll")]).unwrap();
+        assert!(both.contains("Aurora/steamclient64.dll / Aurora/steamclient.dll"));
         for code in [None, Some(0), Some(1)] {
-            assert!(dll_exit_diagnostic(code, 123, path).is_none());
+            assert!(dll_exit_diagnostic(code, 123, &[path]).is_none());
         }
     }
 
