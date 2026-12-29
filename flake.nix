@@ -16,39 +16,52 @@
       cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
       version = cargoToml.workspace.package.version;
 
+      mkDeps = pkgs: {
+        runtimeLibs = with pkgs; [
+          cairo
+          dbus
+          glib
+          gtk4
+          libGL
+          libadwaita
+          libpulseaudio
+          libx11
+          libxcb
+          libxcursor
+          libxi
+          libxkbcommon
+          libxrandr
+          openssl
+          sdl3
+          vulkan-loader
+          wayland
+        ];
+
+        htmlHelperLibs = with pkgs; [
+          glib
+          gtk3
+          webkitgtk_4_1
+        ];
+
+        buildInputs = with pkgs; [
+          dbus
+          glib
+          libx11
+          libxcb
+          libxcursor
+          libxi
+          libxkbcommon
+          libxrandr
+          openssl
+          wayland
+        ];
+      };
+
       mkAurora =
         pkgs:
         let
           inherit (pkgs) lib;
-
-          runtimeLibs = with pkgs; [
-            cairo
-            dbus
-            glib
-            gtk3
-            gtk4
-            libGL
-            libadwaita
-            libayatana-appindicator
-            libpulseaudio
-            libx11
-            libxcb
-            libxcursor
-            libxi
-            libxkbcommon
-            libxrandr
-            openssl
-            sdl3
-            systemdLibs
-            vulkan-loader
-            wayland
-          ];
-
-          htmlHelperLibs = with pkgs; [
-            glib
-            gtk3
-            webkitgtk_4_1
-          ];
+          inherit (mkDeps pkgs) runtimeLibs htmlHelperLibs buildInputs;
 
           nativeBuildInputs = with pkgs; [
             cmake
@@ -57,28 +70,16 @@
             patchelf
             pkg-config
           ];
-
-          buildInputs = with pkgs; [
-            dbus
-            glib
-            gtk3
-            libayatana-appindicator
-            libx11
-            libxcb
-            libxcursor
-            libxi
-            libxkbcommon
-            libxrandr
-            openssl
-            sdl3
-            systemdLibs
-            wayland
-          ];
         in
         pkgs.rustPlatform.buildRustPackage {
           pname = "aurora";
           inherit version;
-          src = lib.cleanSource ./.;
+          src = lib.cleanSourceWith {
+            src = ./.;
+            filter =
+              path: type:
+              lib.cleanSourceFilter path type && !(type == "directory" && baseNameOf path == "target");
+          };
 
           cargoLock.lockFile = ./Cargo.lock;
 
@@ -136,14 +137,18 @@
             install -Dm755 "$release_dir/libVkLayer_aurora_overlay.so" "$out/lib/aurora/libVkLayer_aurora_overlay.so"
             install -Dm755 "$release_dir/libaurora_htmlsurface.so" "$out/lib/aurora/libaurora_htmlsurface.so"
 
-            ln -s "$out/lib/aurora/libVkLayer_aurora_overlay.so" "$out/lib/libVkLayer_aurora_overlay.so"
-            ln -s "$out/lib/aurora/libaurora_htmlsurface.so" "$out/lib/libaurora_htmlsurface.so"
-
-            # Only extend PATH for ffmpeg; runtime dlopen'd libraries are added
-            # via RPATH in postFixup so LD_LIBRARY_PATH never leaks into games
-            # or Proton processes launched by Aurora.
+            # Extend PATH for ffmpeg, fc-match (fontconfig), and xdg-open
+            # (xdg-utils); runtime dlopen'd libraries are added via RPATH in
+            # postFixup so LD_LIBRARY_PATH never leaks into games or Proton
+            # processes launched by Aurora.
             makeWrapper "$out/lib/aurora/aurora" "$out/bin/aurora" \
-              --prefix PATH : "${lib.makeBinPath [ pkgs.ffmpeg ]}"
+              --prefix PATH : "${
+                lib.makeBinPath [
+                  pkgs.ffmpeg
+                  pkgs.fontconfig
+                  pkgs.xdg-utils
+                ]
+              }"
 
             install -d "$out/share/vulkan/implicit_layer.d"
             cat > "$out/share/vulkan/implicit_layer.d/VkLayer_aurora_overlay.json" <<EOF
@@ -178,12 +183,15 @@
 
           # Run after fixupPhase so shrink-rpath does not strip libraries that
           # are loaded via dlopen rather than listed in DT_NEEDED (GTK3/4,
-          # Cairo, libadwaita, AppIndicator, SDL3, Vulkan, Wayland/X11,
-          # WebKit2GTK). Using RPATH avoids leaking LD_LIBRARY_PATH to child
-          # games and Proton processes.
+          # Cairo, libadwaita, SDL3, Vulkan, Wayland/X11, WebKit2GTK). Using
+          # RPATH avoids leaking LD_LIBRARY_PATH to child games and Proton
+          # processes. Wrap aurora-html-helper after patching its RPATH so
+          # WebKit2GTK can load glib-networking TLS/GIO modules for HTTPS.
           postFixup = ''
             patchelf --add-rpath "${lib.makeLibraryPath runtimeLibs}" "$out/lib/aurora/aurora"
             patchelf --add-rpath "${lib.makeLibraryPath htmlHelperLibs}" "$out/lib/aurora/aurora-html-helper"
+            wrapProgram "$out/lib/aurora/aurora-html-helper" \
+              --prefix GIO_EXTRA_MODULES : "${pkgs.glib-networking}/lib/gio/modules"
           '';
 
           meta = {
@@ -219,29 +227,7 @@
         system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
-          runtimeLibs = with pkgs; [
-            cairo
-            dbus
-            glib
-            gtk3
-            gtk4
-            libGL
-            libadwaita
-            libayatana-appindicator
-            libpulseaudio
-            libx11
-            libxcb
-            libxcursor
-            libxi
-            libxkbcommon
-            libxrandr
-            openssl
-            sdl3
-            systemdLibs
-            vulkan-loader
-            wayland
-            webkitgtk_4_1
-          ];
+          deps = mkDeps pkgs;
         in
         {
           default = pkgs.mkShell {
@@ -250,31 +236,18 @@
               clippy
               cmake
               ffmpeg
+              fontconfig
               ninja
               pkg-config
               rust-analyzer
               rustc
               rustfmt
+              xdg-utils
             ];
 
-            buildInputs = with pkgs; [
-              dbus
-              glib
-              gtk3
-              libayatana-appindicator
-              libx11
-              libxcb
-              libxcursor
-              libxi
-              libxkbcommon
-              libxrandr
-              openssl
-              sdl3
-              systemdLibs
-              wayland
-            ];
+            inherit (deps) buildInputs;
 
-            LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath runtimeLibs;
+            LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (deps.runtimeLibs ++ deps.htmlHelperLibs);
             RUST_SRC_PATH = pkgs.rustPlatform.rustLibSrc;
           };
         }
