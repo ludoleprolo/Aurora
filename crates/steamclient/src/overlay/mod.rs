@@ -100,6 +100,24 @@ pub fn screenshot_hotkey() -> (u8, u32) {
     (SHOT_MODS.load(Ordering::Relaxed), SHOT_VK.load(Ordering::Relaxed))
 }
 
+/// Legacy and raw input can report the same press. Always process release,
+/// even if the modifiers changed while the key was down.
+#[cfg(any(windows, test))]
+fn screenshot_press(held: &AtomicBool, down: bool, repeat: bool) -> bool {
+    let was_down = held.swap(down, Ordering::Relaxed);
+    down && !was_down && !repeat
+}
+
+#[test]
+fn screenshot_press_deduplicates_raw_and_legacy_events() {
+    let held = AtomicBool::new(false);
+    assert!(screenshot_press(&held, true, false));
+    assert!(!screenshot_press(&held, true, false));
+    assert!(!screenshot_press(&held, true, true));
+    assert!(!screenshot_press(&held, false, false));
+    assert!(screenshot_press(&held, true, false));
+}
+
 /// The screenshot hotkey was pressed: hooked games get `ScreenshotRequested`,
 /// otherwise the active renderer captures the next frame.
 pub fn screenshot_key() {
@@ -289,6 +307,11 @@ mod shared {
     }
 
     pub fn take_for_present() -> (Vec<TexOp>, Option<Arc<Frame>>) {
+        // All five Windows backends pass here even with the overlay closed.
+        // None implements GPU readback, so use the asynchronous window capture.
+        if super::SHOT.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            crate::screenshots::capture_window();
+        }
         with(|s| (std::mem::take(&mut s.tex_ops), s.frame.clone()))
     }
 

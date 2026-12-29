@@ -84,8 +84,8 @@ impl Session {
         self.conn.send(&ToGame::Config { overlay_mods, overlay_vk, shot_mods, shot_vk });
     }
 
-    pub fn take_screenshot(&self) {
-        self.conn.send(&ToGame::TakeScreenshot);
+    pub fn take_screenshot(&self) -> bool {
+        self.conn.send(&ToGame::TakeScreenshot)
     }
 
     /// Read what the game sent. Returns events and whether the game is still alive.
@@ -116,18 +116,20 @@ impl Session {
                 Ok(FromGame::Screenshot(ok)) => {
                     res.screenshot_saved = Some(ok);
                     self.wake_now();
+                    return res;
                 }
                 Ok(FromGame::ScreenshotStart { width, height }) => {
                     let expected = (width as usize).checked_mul(height as usize).and_then(|px| px.checked_mul(3));
                     if let Some(cap) = expected.filter(|&c| c > 0 && c <= MAX_SCREENSHOT_BYTES) {
                         self.shot_buf = Some((width, height, Vec::with_capacity(cap)));
                     } else {
+                        tracing::warn!(width, height, "invalid or oversized overlay screenshot");
                         self.shot_buf = None;
                     }
                 }
                 Ok(FromGame::ScreenshotChunk(chunk)) => {
-                    if let Some((_, _, buf)) = self.shot_buf.as_mut() {
-                        if buf.len().saturating_add(chunk.len()) <= MAX_SCREENSHOT_BYTES {
+                    if let Some((w, h, buf)) = self.shot_buf.as_mut() {
+                        if buf.len().saturating_add(chunk.len()) <= *w as usize * *h as usize * 3 {
                             buf.extend_from_slice(&chunk);
                         } else {
                             self.shot_buf = None;
@@ -137,12 +139,20 @@ impl Session {
                 Ok(FromGame::ScreenshotEnd) => {
                     if let Some((w, h, rgb)) = self.shot_buf.take() {
                         res.screenshot_rgb = Some((w, h, rgb));
-                        self.wake_now();
+                    } else {
+                        res.screenshot_saved = Some(false);
                     }
+                    // Deliver this image before a second capture or disconnect can overwrite it.
+                    self.wake_now();
+                    return res;
                 }
                 Ok(FromGame::Hello { .. }) => {}
                 Err(std::sync::mpsc::TryRecvError::Empty) => return res,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if self.shot_buf.take().is_some() {
+                        tracing::warn!("overlay disconnected during screenshot transfer");
+                        res.screenshot_saved = Some(false);
+                    }
                     res.alive = false;
                     return res;
                 }

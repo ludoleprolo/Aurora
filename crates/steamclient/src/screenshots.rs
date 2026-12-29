@@ -110,6 +110,7 @@ fn ready(handle: u32, result: i32) {
 
 fn finish(r: Result<PathBuf, String>) -> u32 {
     let h = NEXT.fetch_add(1, Ordering::Relaxed);
+    crate::overlay::tell_app(crate::overlay::wire::FromGame::Screenshot(r.is_ok()));
     match r {
         Ok(p) => {
             crate::log!("screenshot saved: {}", p.display());
@@ -167,9 +168,7 @@ pub fn requested_by_key() {
 pub fn save_frame(rgb: Vec<u8>, width: u32, height: u32) {
     std::thread::spawn(move || {
         let r = save_rgb(rgb, width, height);
-        let ok = r.is_ok();
         finish(r);
-        crate::overlay::tell_app(crate::overlay::wire::FromGame::Screenshot(ok));
     });
 }
 
@@ -177,9 +176,7 @@ pub fn save_frame(rgb: Vec<u8>, width: u32, height: u32) {
 pub fn capture_window() {
     std::thread::spawn(|| {
         let r = capture::game_window().ok_or_else(|| "couldn't capture the game window".to_string()).and_then(|(rgb, w, h)| save_rgb(rgb, w, h));
-        let ok = r.is_ok();
         finish(r);
-        crate::overlay::tell_app(crate::overlay::wire::FromGame::Screenshot(ok));
     });
 }
 
@@ -188,10 +185,7 @@ extern "C" fn trigger(_t: This) {
         lock().post(REQUESTED, vec![0]);
         return;
     }
-    std::thread::spawn(|| {
-        let r = capture::game_window().ok_or_else(|| "couldn't capture the game window".to_string()).and_then(|(rgb, w, h)| save_rgb(rgb, w, h));
-        finish(r);
-    });
+    capture_window();
 }
 
 extern "C" fn hook(_t: This, on: bool) {
@@ -216,6 +210,7 @@ mod capture {
         fn EnumWindows(f: extern "system" fn(*mut c_void, isize) -> i32, param: isize) -> i32;
         fn GetWindowThreadProcessId(hwnd: *mut c_void, pid: *mut u32) -> u32;
         fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+        fn GetForegroundWindow() -> *mut c_void;
         fn GetWindowRect(hwnd: *mut c_void, rect: *mut [i32; 4]) -> i32;
         fn GetDC(hwnd: *mut c_void) -> *mut c_void;
         fn ReleaseDC(hwnd: *mut c_void, dc: *mut c_void) -> i32;
@@ -255,7 +250,11 @@ mod capture {
 
     /// The game window as it is on screen: (RGB, width, height).
     pub fn game_window() -> Option<(Vec<u8>, u32, u32)> {
-        let (_, r) = window()?;
+        let (hwnd, r) = window()?;
+        // BitBlt reads the desktop. Do not capture another app after a focus change.
+        if unsafe { GetForegroundWindow() } != hwnd {
+            return None;
+        }
         let (w, h) = (r[2] - r[0], r[3] - r[1]);
         if w <= 0 || h <= 0 {
             return None;
@@ -275,12 +274,13 @@ mod capture {
             info[12..14].copy_from_slice(&1u16.to_le_bytes());
             info[14..16].copy_from_slice(&32u16.to_le_bytes());
             let mut bgra = vec![0u8; (w * h * 4) as usize];
-            let lines = if ok { GetDIBits(mem, bmp, 0, h as u32, bgra.as_mut_ptr().cast(), info.as_mut_ptr(), 0) } else { 0 };
+            // GetDIBits requires the bitmap to be deselected first.
             SelectObject(mem, old);
+            let lines = if ok { GetDIBits(mem, bmp, 0, h as u32, bgra.as_mut_ptr().cast(), info.as_mut_ptr(), 0) } else { 0 };
             DeleteObject(bmp);
             DeleteDC(mem);
             ReleaseDC(std::ptr::null_mut(), screen);
-            if lines <= 0 {
+            if lines != h {
                 return None;
             }
             let rgb = bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
