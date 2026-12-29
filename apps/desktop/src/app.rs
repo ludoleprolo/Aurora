@@ -286,6 +286,7 @@ pub struct SteamApp {
     taskbar: crate::taskbar::Taskbar,
     flags: crate::builtin::settings::SharedFlags,
     pub friends_window: crate::friends_window::FriendsWindow,
+    #[cfg(target_os = "linux")]
     desktop_notify: crate::desktop_notify::Notifications,
     links: std::sync::mpsc::Receiver<crate::links::LinkRequest>,
     pub launch_popup: Option<crate::launch_popup::LaunchPopup>,
@@ -503,6 +504,7 @@ impl SteamApp {
             taskbar: crate::taskbar::Taskbar::new(cc),
             flags,
             friends_window: Default::default(),
+            #[cfg(target_os = "linux")]
             desktop_notify: Default::default(),
             links: crate::links::listen(cc.egui_ctx.clone()),
             launch_popup: None,
@@ -572,6 +574,7 @@ impl SteamApp {
         }
         let now = ctx.input(|i| i.time);
         while let Ok(e) = self.events.try_recv() {
+            #[cfg(target_os = "linux")]
             self.desktop_notify.on_event(&e, &self.state, &self.prefs, &self._rt);
             // Toast-worthy things are decided before state changes.
             if let Event::Message(m) = &e {

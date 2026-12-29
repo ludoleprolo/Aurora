@@ -78,10 +78,6 @@ impl Notifications {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-fn send(_: &Runtime, _: String, _: String) {}
-
-#[cfg(target_os = "linux")]
 fn send(rt: &Runtime, title: String, body: String) {
     rt.spawn(async move {
         if let Err(error) = notify(&title, &body).await {
@@ -90,9 +86,9 @@ fn send(rt: &Runtime, title: String, body: String) {
     });
 }
 
-#[cfg(target_os = "linux")]
 async fn notify(title: &str, body: &str) -> zbus::Result<()> {
-    let conn = zbus::Connection::session().await?;
+    static SESSION: tokio::sync::OnceCell<zbus::Connection> = tokio::sync::OnceCell::const_new();
+    let conn = SESSION.get_or_try_init(zbus::Connection::session).await?;
     let actions: &[&str] = &[];
     let hints = HashMap::<&str, zbus::zvariant::Value>::new();
     // Notification servers may interpret the body as markup.
@@ -145,6 +141,22 @@ mod tests {
             playing,
         ] {
             assert!(n.collect(&event, &state, &prefs).is_empty());
+        }
+    }
+
+    #[test]
+    fn partial_group_persona_preserves_friend_presence() {
+        for game in [None, Some(10)] {
+            let (mut state, prefs, mut n) = setup();
+            let online = Event::Personas(vec![persona(2, Online, game)]);
+            let partial = Event::GroupPersonas(vec![Persona { steam_id: 2, name: "Alex".into(), ..Default::default() }]);
+            for event in [&online, &partial, &online] {
+                assert!(n.collect(event, &state, &prefs).is_empty());
+                state.apply(event);
+                assert_eq!(n.seen.get(&2), Some(&(Online, game)));
+                let friend = state.persona(2);
+                assert_eq!((friend.state, friend.game_app_id), (Online, game));
+            }
         }
     }
 
