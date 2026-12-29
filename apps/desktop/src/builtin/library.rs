@@ -1295,7 +1295,7 @@ impl Library {
             .local
             .games
             .iter()
-            .filter(|g| g.state == model::InstallState::UpdateRequired)
+            .filter(|g| g.state == model::InstallState::UpdateRequired && ctx.state.allows_local_update(g.app_id))
             .filter(|g| self.games.get(&g.app_id).is_none_or(|s| s.auto_update != 1))
             .filter(|g| !ctx.state.downloads.contains_key(&g.app_id) && !ctx.state.download_queue.contains(&g.app_id))
             .filter(|g| self.auto_queued.insert(g.app_id))
@@ -3805,6 +3805,9 @@ impl Library {
     /// Is a newer build of the installed version out? (Cached: it reads the
     /// game's manifest from disk.)
     fn needs_update(&mut self, ctx: &Ctx, g: &InstalledGame) -> bool {
+        if !ctx.state.allows_local_update(g.app_id) {
+            return false;
+        }
         if g.state == model::InstallState::UpdateRequired {
             return true;
         }

@@ -964,6 +964,11 @@ impl State {
         self.typing.get(&id).is_some_and(|t| now().saturating_sub(*t) < 8)
     }
 
+    /// Local manifests can belong to another account. Check ownership once the library is available.
+    pub fn allows_local_update(&self, id: AppId) -> bool {
+        self.apps.as_ref().is_none_or(|apps| apps.contains_key(&id))
+    }
+
     pub fn app_name(&self, id: AppId) -> Option<&str> {
         self.apps.as_ref().and_then(|a| a.get(&id)).map(|a| a.name.as_str()).or_else(|| self.app_names.get(&id).map(|s| s.as_str()))
     }

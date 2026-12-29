@@ -496,6 +496,14 @@ fn cloud_lock(account: SteamId, app: AppId) -> std::sync::Arc<tokio::sync::Mutex
 /// How often to ask Steam for new game builds while signed in.
 const LIBRARY_REFRESH: Duration = Duration::from_secs(60 * 60);
 
+fn missing_app_error(app_id: AppId, library_loaded: bool, loading_message: &str) -> String {
+    if library_loaded {
+        format!("This account does not own app {app_id}.")
+    } else {
+        loading_message.into()
+    }
+}
+
 /// Data the online loop keeps between messages.
 struct Online {
     conn: Connection,
@@ -2440,7 +2448,8 @@ impl Online {
         let Some(req) = next else { return };
         let app_id = req.app_id;
         let Some(app) = self.apps.get(&app_id).cloned() else {
-            let _ = done.send((app_id, Err("Your library is still loading. Try again in a moment.".into())));
+            let error = missing_app_error(app_id, self.apps_fresh, "Your library is still loading. Try again in a moment.");
+            let _ = done.send((app_id, Err(error)));
             return;
         };
         self.active_req = Some(req.clone());
@@ -3286,7 +3295,8 @@ impl Online {
             return Ok(());
         }
         let Some(app) = self.apps.get(&app_id) else {
-            sink(Event::Error("Library is still loading, try again in a moment".into()));
+            let error = missing_app_error(app_id, self.apps_fresh, "Library is still loading, try again in a moment");
+            sink(Event::Error(error));
             return Ok(());
         };
         if self.running.contains_key(&app_id) {
@@ -4570,6 +4580,24 @@ mod invite_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn missing_app_only_reports_loading_until_the_library_arrives() {
+        let loading = "Library is still loading, try again in a moment";
+        assert_eq!(super::missing_app_error(223850, false, loading), loading);
+        assert_eq!(super::missing_app_error(223850, true, loading), "This account does not own app 223850.");
+    }
+
+    #[test]
+    fn local_updates_skip_unowned_manifests_once_the_library_arrives() {
+        let mut state = crate::State::default();
+        assert!(state.allows_local_update(223850));
+        state.apply(&crate::Event::Apps(vec![model::OwnedApp { app_id: 42, ..Default::default() }]));
+        assert!(state.allows_local_update(42));
+        assert!(!state.allows_local_update(223850));
+        state.apply(&crate::Event::Apps(Vec::new()));
+        assert!(!state.allows_local_update(42));
+    }
+
     #[test]
     fn cloud_operations_share_a_lock_only_for_the_same_account_and_app() {
         let guard = super::cloud_lock(10, 20).try_lock_owned().unwrap();
