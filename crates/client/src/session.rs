@@ -752,7 +752,7 @@ async fn online(
         if let Some(cache) = offline::load_account(me).filter(|c| !c.apps.is_empty()) {
             tracing::info!("showing the saved library ({} apps) while Steam sends the current one", cache.apps.len());
             st.apps = cache.apps.iter().map(|a| (a.app_id, a.clone())).collect();
-            sink(Event::Apps(cache.apps));
+            sink(Event::Apps { apps: cache.apps, fresh: false });
         }
         // Play time and stats from an earlier offline run go to Steam now.
         st.flush_offline(sink);
@@ -1855,7 +1855,7 @@ async fn online(
             },
             Some(apps) = apps_rx.recv() => {
                 st.apps = apps.iter().map(|a| (a.app_id, a.clone())).collect();
-                sink(Event::Apps(apps));
+                sink(Event::Apps { apps, fresh: true });
                 // Installs queued while the saved library was showing go now.
                 if !st.apps_fresh {
                     st.apps_fresh = true;
@@ -2448,8 +2448,7 @@ impl Online {
         let Some(req) = next else { return };
         let app_id = req.app_id;
         let Some(app) = self.apps.get(&app_id).cloned() else {
-            let error = missing_app_error(app_id, self.apps_fresh, "Your library is still loading. Try again in a moment.");
-            let _ = done.send((app_id, Err(error)));
+            let _ = done.send((app_id, Err(format!("This account does not own app {app_id}."))));
             return;
         };
         self.active_req = Some(req.clone());
@@ -4186,7 +4185,7 @@ impl Online {
         sink(Event::Link(Link::Offline));
         sink(Event::LoggedIn { steam_id: self.me, account: self.account.clone() });
         sink(Event::AccountInfo { persona_name: name, country: cache.country });
-        sink(Event::Apps(cache.apps));
+        sink(Event::Apps { apps: cache.apps, fresh: false });
         sink(Event::Friends(self.friends.iter().map(|(k, v)| (*k, *v)).collect()));
         sink(Event::Personas(self.personas.values().cloned().collect()));
     }
@@ -4588,13 +4587,23 @@ mod tests {
     }
 
     #[test]
-    fn local_updates_skip_unowned_manifests_once_the_library_arrives() {
+    fn local_updates_wait_for_steam_before_filtering_unowned_manifests() {
         let mut state = crate::State::default();
         assert!(state.allows_local_update(223850));
-        state.apply(&crate::Event::Apps(vec![model::OwnedApp { app_id: 42, ..Default::default() }]));
+        let apps = vec![model::OwnedApp { app_id: 42, ..Default::default() }];
+        state.apply(&crate::Event::Apps { apps: apps.clone(), fresh: false });
+        assert!(state.allows_local_update(223850));
+        state.apply(&crate::Event::Apps { apps, fresh: true });
         assert!(state.allows_local_update(42));
         assert!(!state.allows_local_update(223850));
-        state.apply(&crate::Event::Apps(Vec::new()));
+    }
+
+    #[test]
+    fn only_a_confirmed_empty_library_hides_all_local_updates() {
+        let mut state = crate::State::default();
+        state.apply(&crate::Event::Apps { apps: Vec::new(), fresh: false });
+        assert!(state.allows_local_update(42));
+        state.apply(&crate::Event::Apps { apps: Vec::new(), fresh: true });
         assert!(!state.allows_local_update(42));
     }
 

@@ -509,7 +509,7 @@ impl Extension for Library {
                     Err(error) => ctx.toast(t!("Steam didn't accept that: {error}", error = error)),
                 }
             }
-            client::Event::Apps(_) => {
+            client::Event::Apps { .. } => {
                 self.send_cloud_settings(ctx);
                 self.auto_update(ctx);
             }
