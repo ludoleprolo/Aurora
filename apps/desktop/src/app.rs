@@ -1843,6 +1843,7 @@ impl eframe::App for SteamApp {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.overlay.flush_window_bounds(&mut self.prefs);
         self.sync_client_preferences(true);
         self.prefs.steam_profile_ui = self.flags.lock().unwrap().steam_profile_ui;
         self.prefs.ext_data = self.registry.save_all().into_iter().collect();
