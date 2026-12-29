@@ -254,10 +254,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
 fn screenshot_input(vk: u32, down: bool, repeat: bool, read_modifiers: impl FnOnce() -> u8) {
     let (mods, key) = super::screenshot_hotkey();
-    if vk == key && super::screenshot_press(&SHOT_DOWN, down, repeat)
-        && read_modifiers() == mods && shared::with(|s| s.connected)
-    {
-        super::screenshot_key();
+    if vk == key && super::screenshot_press(&SHOT_DOWN, down, repeat) && read_modifiers() == mods {
+        let action = shared::with(|s| {
+            s.connected.then(|| super::direct_screenshot_action(s.open, &mut s.overlay_shot))
+        });
+        match action {
+            Some(super::ShotAction::CloseAndDefer) => shared::set_open(false, true, false),
+            Some(super::ShotAction::CaptureNow) => super::screenshot_key(),
+            None => {}
+        }
     }
 }
 

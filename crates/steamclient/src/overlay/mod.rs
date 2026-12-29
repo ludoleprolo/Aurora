@@ -148,6 +148,36 @@ fn overlay_screenshot_waits_for_a_clear_present() {
     assert_eq!(shot.on_present(), OverlayShot::Idle);
 }
 
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq)]
+enum ShotAction {
+    CaptureNow,
+    CloseAndDefer,
+}
+
+#[cfg(any(windows, test))]
+fn direct_screenshot_action(open: bool, shot: &mut OverlayShot) -> ShotAction {
+    if open {
+        *shot = OverlayShot::Clear;
+        ShotAction::CloseAndDefer
+    } else {
+        ShotAction::CaptureNow
+    }
+}
+
+#[test]
+fn direct_screenshot_clears_open_overlay_only() {
+    let mut shot = OverlayShot::Idle;
+    assert_eq!(direct_screenshot_action(true, &mut shot), ShotAction::CloseAndDefer);
+    assert_eq!(shot, OverlayShot::Clear);
+    assert_eq!(shot.on_present(), OverlayShot::Clear);
+    assert_eq!(shot.on_present(), OverlayShot::Capture);
+    assert_eq!(shot.on_present(), OverlayShot::Idle);
+
+    assert_eq!(direct_screenshot_action(false, &mut shot), ShotAction::CaptureNow);
+    assert_eq!(shot, OverlayShot::Idle);
+}
+
 /// The screenshot hotkey was pressed: hooked games get `ScreenshotRequested`,
 /// otherwise the active renderer captures the next frame.
 pub fn screenshot_key() {
@@ -283,7 +313,7 @@ mod shared {
         pub open: bool,
         pub size: (u32, u32),
         pub frame: Option<Arc<Frame>>,
-        overlay_shot: OverlayShot,
+        pub(super) overlay_shot: OverlayShot,
         pub tex_ops: Vec<TexOp>,
         pub out: Vec<FromGame>,
         pub input: Vec<Input>,

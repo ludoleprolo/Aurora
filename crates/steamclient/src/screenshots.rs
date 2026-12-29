@@ -108,9 +108,11 @@ fn ready(handle: u32, result: i32) {
     lock().post(READY, b.0);
 }
 
-fn finish(r: Result<PathBuf, String>) -> u32 {
+fn finish(r: Result<PathBuf, String>, notify_app: bool) -> u32 {
     let h = NEXT.fetch_add(1, Ordering::Relaxed);
-    crate::overlay::tell_app(crate::overlay::wire::FromGame::Screenshot(r.is_ok()));
+    if notify_app {
+        crate::overlay::tell_app(crate::overlay::wire::FromGame::Screenshot(r.is_ok()));
+    }
     match r {
         Ok(p) => {
             crate::log!("screenshot saved: {}", p.display());
@@ -128,10 +130,10 @@ fn finish(r: Result<PathBuf, String>) -> u32 {
 extern "C" fn write(_t: This, rgb: *const u8, size: u32, width: i32, height: i32) -> u32 {
     let (w, h) = (width.max(0) as u32, height.max(0) as u32);
     if rgb.is_null() || w == 0 || h == 0 || (size as u64) < w as u64 * h as u64 * 3 {
-        return finish(Err("bad image".into()));
+        return finish(Err("bad image".into()), false);
     }
     let data = slice(rgb, (w * h * 3) as usize).to_vec();
-    finish(save_rgb(data, w, h))
+    finish(save_rgb(data, w, h), false)
 }
 
 /// Copy a file the game wrote (JPEG, or anything `image` reads) into the library.
@@ -143,12 +145,12 @@ fn add_file(file: &str) -> Result<PathBuf, String> {
 
 extern "C" fn add(_t: This, file: *const c_char, _thumbnail: *const c_char, _w: i32, _h: i32) -> u32 {
     let f = unsafe { text(file) };
-    finish(add_file(&f))
+    finish(add_file(&f), false)
 }
 
 extern "C" fn add_vr(_t: This, _kind: i32, file: *const c_char, _vr_file: *const c_char) -> u32 {
     let f = unsafe { text(file) };
-    finish(add_file(&f))
+    finish(add_file(&f), false)
 }
 
 /// Whether the game takes its own screenshots (`HookScreenshots`).
@@ -168,7 +170,7 @@ pub fn requested_by_key() {
 pub fn save_frame(rgb: Vec<u8>, width: u32, height: u32) {
     std::thread::spawn(move || {
         let r = save_rgb(rgb, width, height);
-        finish(r);
+        finish(r, true);
     });
 }
 
@@ -176,7 +178,7 @@ pub fn save_frame(rgb: Vec<u8>, width: u32, height: u32) {
 pub fn capture_window() {
     std::thread::spawn(|| {
         let r = capture::game_window().ok_or_else(|| "couldn't capture the game window".to_string()).and_then(|(rgb, w, h)| save_rgb(rgb, w, h));
-        finish(r);
+        finish(r, true);
     });
 }
 
