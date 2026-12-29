@@ -3,6 +3,12 @@
 use egui::{Color32, CornerRadius, FontFamily, FontId, Stroke, Visuals};
 use serde::{Deserialize, Serialize};
 
+/// WCAG relative luminance of an opaque sRGB color.
+pub fn relative_luminance(color: Color32) -> f32 {
+    let rgb = egui::Rgba::from(color);
+    0.2126 * rgb.r() + 0.7152 * rgb.g() + 0.0722 * rgb.b()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WeightPreset {
@@ -334,11 +340,24 @@ impl Theme {
             0xd56199 => (0xa2326c, 0xffa0d8),
             0x9141ac => (0x8939a4, 0xfba7ff),
             0x6f8396 => (0x526678, 0xbbd1e5),
-            // Custom fills have no native standalone counterpart. Keep their
-            // neutral-surface labels legible instead of guessing a tint.
-            _ => return self.text,
+            _ => return self.custom_accent_text(),
         };
         hex(if self.dark { dark } else { light })
+    }
+
+    /// Tint custom Adwaita labels toward the foreground until they reach 4.5:1.
+    pub fn custom_accent_text(&self) -> Color32 {
+        let target = if self.dark { Color32::WHITE } else { Color32::BLACK };
+        let bg = relative_luminance(self.bg) + 0.05;
+        for step in 1..10 {
+            let color = crate::widgets::mix(self.accent, target, step as f32 / 10.0);
+            let fg = relative_luminance(color) + 0.05;
+            let contrast = if self.dark { fg / bg } else { bg / fg };
+            if contrast >= 4.5 {
+                return color;
+            }
+        }
+        target
     }
 
     /// Color for hyperlinks on neutral surfaces.
@@ -1209,14 +1228,7 @@ mod tests {
     }
 
     fn contrast(a: Color32, b: Color32) -> f32 {
-        let luminance = |color: Color32| {
-            let linear = |channel: u8| {
-                let channel = channel as f32 / 255.0;
-                if channel <= 0.04045 { channel / 12.92 } else { ((channel + 0.055) / 1.055).powf(2.4) }
-            };
-            0.2126 * linear(color.r()) + 0.7152 * linear(color.g()) + 0.0722 * linear(color.b())
-        };
-        let (a, b) = (luminance(a), luminance(b));
+        let (a, b) = (relative_luminance(a), relative_luminance(b));
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
     }
 

@@ -10,7 +10,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use crate::Error;
 use crate::color::{ThemeColor, parse_hex_color};
-use crate::native::{NativeAppearance, NativeThemeConfig, NativeThemeOverrides};
+use crate::native::{NativeAccent, NativeAppearance, NativeThemeConfig, NativeThemeOverrides};
 use crate::tree::LayoutTree;
 
 /// Validate a theme package id (`[a-z0-9_-]+`, 1..=64 chars).
@@ -463,6 +463,13 @@ pub struct ThemeOption {
 }
 
 impl ThemeOption {
+    pub fn is_native_accent(&self) -> bool {
+        self.kind == OptionKind::Select && self.choices.iter().any(|choice| {
+            choice.overrides.as_ref().and_then(|bundle| bundle.native)
+                .is_some_and(|native| native.accent.is_some())
+        })
+    }
+
     pub fn apply(
         &self,
         value: Option<&OptionValue>,
@@ -718,6 +725,14 @@ impl ThemeManifest {
             };
             if let Some(overrides) = bundle.and_then(|bundle| bundle.native) {
                 overrides.apply_to(&mut native);
+            } else if option.is_native_accent() {
+                // A custom selection occupies the same option as the named presets.
+                let color = value.as_str()
+                    .filter(|s| s.starts_with('#') && s.len() == 7)
+                    .and_then(|hex| parse_hex_color(hex).ok());
+                if let Some(color) = color {
+                    native.accent = NativeAccent::Custom([color.r(), color.g(), color.b()]);
+                }
             }
         }
         Some(native)
