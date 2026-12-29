@@ -44,6 +44,20 @@ enum Win {
 }
 
 impl Win {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Overview => "overview",
+            Self::Achievements => "achievements",
+            Self::Friends => "friends",
+            Self::Chat => "chat",
+            Self::Notes => "notes",
+            Self::Community => "community",
+            Self::Screenshots => "screenshots",
+            Self::Controller => "controller",
+            Self::Pages => "pages",
+        }
+    }
+
     const ALL: [Win; 9] = [
         Win::Overview,
         Win::Achievements,
@@ -61,6 +75,7 @@ impl Win {
 struct WinState {
     open: bool,
     pinned: bool,
+    pending_bounds: Option<[f32; 4]>,
     /// How see-through the window is while pinned over the game.
     opacity: f32,
 }
@@ -193,7 +208,7 @@ impl Overlay {
         // A game's in-game overlay sent something: run the UI.
         let main = ctx.clone();
         client::ingame::set_waker(move || crate::ingame::wake(&main, std::time::Duration::ZERO));
-        let closed = WinState { open: false, pinned: false, opacity: 0.85 };
+        let closed = WinState { open: false, pinned: false, pending_bounds: None, opacity: 0.85 };
         let mut wins = [closed; 9];
         // Like Steam: the game overview and friends open by default.
         wins[Win::Overview as usize].open = true;
@@ -497,6 +512,22 @@ impl Overlay {
             }
             _ => false,
         }
+    }
+
+    /// Keep moves out of eframe's periodic autosave until the overlay closes.
+    /// The game's Shift+Tab can also clear `open` directly, bypassing `close`.
+    pub fn commit_window_bounds(&mut self, prefs: &mut crate::app::Prefs) -> bool {
+        if self.open {
+            return false;
+        }
+        let mut changed = false;
+        for win in Win::ALL {
+            if let Some(bounds) = self.win_mut(win).pending_bounds.take() {
+                prefs.overlay_windows.insert(win.key().into(), bounds);
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn win(&self, w: Win) -> WinState {
@@ -1607,6 +1638,21 @@ fn window_frame(t: &Theme, opacity: f32) -> egui::Frame {
         .inner_margin(Margin::same(14))
 }
 
+const WINDOW_MIN: Vec2 = vec2(260.0, 160.0);
+
+fn valid_rect(rect: Rect) -> bool {
+    rect.is_positive() && rect.is_finite() && rect.size().is_finite()
+}
+
+fn overlay_window_rect([x, y, w, h]: [f32; 4], screen: Rect) -> Option<Rect> {
+    if !valid_rect(screen) || ![x, y, w, h].into_iter().all(f32::is_finite) || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let size = vec2(w, h).max(WINDOW_MIN).min(screen.size());
+    let pos = pos2(x, y).min(screen.max - size).max(screen.min);
+    Some(Rect::from_min_size(pos, size))
+}
+
 /// One overlay window, Steam style: a title row with pin and close. While the
 /// overlay is closed only pinned windows show, see-through and click-through.
 fn ov_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, win: Win, title: &str, pos: Pos2, size: Vec2, body: impl FnOnce(&mut SteamApp, &mut Ui)) {
@@ -1617,13 +1663,19 @@ fn ov_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, win: Win, title
     }
     let opacity = if active { 1.0 } else { s.opacity };
     let (mut close, mut pin, mut level) = (false, false, s.opacity);
-    egui::Window::new(title)
+    let screen = ctx.content_rect();
+    if !valid_rect(screen) {
+        return;
+    }
+    let saved = app.prefs.overlay_windows.get(win.key()).copied();
+    let rect = s.pending_bounds.or(saved).and_then(|bounds| overlay_window_rect(bounds, screen))
+        .unwrap_or_else(|| Rect::from_min_size(pos, size));
+    let response = egui::Window::new(title)
         .id(egui::Id::unique(("ov-window", win as u8)))
         .title_bar(false)
         .frame(window_frame(t, opacity))
-        .default_pos(pos)
-        .default_size(size)
-        .min_size(vec2(260.0, 160.0))
+        .default_rect(rect)
+        .min_size(WINDOW_MIN.min(screen.size()))
         .resizable(true)
         .movable(active)
         .interactable(active)
@@ -1652,6 +1704,14 @@ fn ov_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, win: Win, title
             body(app, ui);
         });
     let s = app.overlay.win_mut(win);
+    // Pinned windows lose their title row while the overlay is closed.
+    if active && let Some(response) = response {
+        let rect = response.response.rect;
+        let bounds = [rect.left(), rect.top(), rect.width(), rect.height()];
+        if valid_rect(rect) {
+            s.pending_bounds = (saved != Some(bounds)).then_some(bounds);
+        }
+    }
     s.opacity = level;
     if pin {
         s.pinned = !s.pinned;
@@ -2300,6 +2360,34 @@ fn fps_hud(app: &SteamApp, ctx: &egui::Context, t: &Theme) {
                     );
                 });
         });
+}
+
+#[cfg(test)]
+mod overlay_window_tests {
+    use super::*;
+
+    #[test]
+    fn fits_smaller_screen_after_resolution_change() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let rect = overlay_window_rect([1900.0, 500.0, 600.0, 900.0], screen).unwrap();
+        assert_eq!(rect, Rect::from_min_size(pos2(680.0, 0.0), vec2(600.0, 720.0)));
+        let tiny = Rect::from_min_size(pos2(10.0, 20.0), vec2(200.0, 100.0));
+        assert_eq!(overlay_window_rect([-50.0, -70.0, 300.0, 200.0], tiny), Some(tiny));
+    }
+
+    #[test]
+    fn rejects_invalid_bounds_and_empty_screens() {
+        let bounds = [12.0, 40.0, 330.0, 600.0];
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        for (index, value) in [(0, f32::NAN), (1, f32::INFINITY), (2, -1.0), (3, 0.0)] {
+            let mut invalid = bounds;
+            invalid[index] = value;
+            assert_eq!(overlay_window_rect(invalid, screen), None);
+        }
+        for invalid in [Rect::ZERO, Rect::NOTHING, Rect::EVERYTHING] {
+            assert_eq!(overlay_window_rect(bounds, invalid), None);
+        }
+    }
 }
 
 #[cfg(test)]
